@@ -1,6 +1,7 @@
 // fluxdrop-web/app/send/page.tsx
 "use client";
 
+import { ZIP_LIMIT } from "@/lib/transfer/IncomingFile";
 import { useState, useEffect, useRef, useCallback } from "react";
 import dynamic from "next/dynamic";
 
@@ -84,11 +85,6 @@ export default function SendPage() {
   const [connectionType, setConnectionType] = useState<string>("");
   const [connectionQuality, setConnectionQuality] = useState<string>("");
   const [isOffline, setIsOffline] = useState<boolean>(false);
-
-  // Debug info
-  const [fileDebugInfo, setFileDebugInfo] = useState<
-    Array<{ hash?: string; type?: string; size?: number; hex?: string }>
-  >([]);
 
   // Copy status
   const [copyStatus, setCopyStatus] = useState<"none" | "code" | "link">(
@@ -307,40 +303,14 @@ export default function SendPage() {
       return;
     }
 
-    // Calculate debug info for each file
-    Promise.all(
-      selectedFiles.map(async (file) => {
-        const arrayBuffer = await file.arrayBuffer();
-        const hashBuffer = await window.crypto.subtle.digest(
-          "SHA-256",
-          arrayBuffer
-        );
-        const hashB64 = btoa(
-          String.fromCharCode(...new Uint8Array(hashBuffer))
-        );
-        const hex = Array.from(new Uint8Array(arrayBuffer).slice(0, 16))
-          .map((b) => b.toString(16).padStart(2, "0"))
-          .join(" ");
-        return {
-          hash: hashB64,
-          type: file.type,
-          size: file.size,
-          hex,
-        };
-      })
-    ).then((info) => {
-      if (isMountedRef.current) setFileDebugInfo(info);
-    });
-
     if (isMountedRef.current) setStep("transferring");
 
     const transfer = new FileTransferSender(
       (data) => {
-        console.log("[SendPage] rtc.send called, bytes:", data.byteLength);
         return rtcRef.current!.send(data);
       },
-      () => rtcRef.current!.getBufferedAmount(),
-      () => rtcRef.current!.getDataChannelState()
+      () => rtcRef.current?.getBufferedAmount() ?? 0,
+      () => rtcRef.current?.getDataChannelState() ?? "closed"
     );
 
     transfer.setEncryptionKey(sharedSecretRef.current);
@@ -460,10 +430,14 @@ export default function SendPage() {
       sortedFiles.length > 0 &&
       (sortedFiles.length > 1 || (sortedFiles[0] as RelativePathFile).webkitRelativePath)
     ) {
+      const allFiles = [...filesRef.current, ...sortedFiles];
+      if (allFiles.reduce((sum, file) => sum + file.size, 0) > ZIP_LIMIT) {
+        setError("For selections over 128 MB, turn off ZIP and send the files directly.");
+        return;
+      }
       import("jszip").then((JSZipModule) => {
         const JSZip = JSZipModule.default;
         const zip = new JSZip();
-        const allFiles = [...filesRef.current, ...sortedFiles];
         allFiles.forEach((f) => {
           const relPath = (f as RelativePathFile).webkitRelativePath || f.name;
           zip.file(relPath, f);
@@ -1059,7 +1033,7 @@ export default function SendPage() {
                       Pack as ZIP Archive
                     </label>
                     <span className="text-xs text-gray-500">
-                      Preserves folder structure and downloads as a single file.
+                      Preserves folders in one download. For files over 128 MB, use direct transfer.
                     </span>
                   </div>
                 </div>
@@ -1127,7 +1101,7 @@ export default function SendPage() {
                     ? "Drop more files here"
                     : "Drag & Drop files here"}
                 </p>
-                <p className="text-xs text-blue-400 font-medium tracking-wide uppercase">Max 2GB per file</p>
+                <p className="text-xs text-blue-400 font-medium tracking-wide uppercase">Up to 5 GB per file · Requires free space on the receiving device</p>
               </div>
 
               {/* Selected Files Grid */}
@@ -1411,7 +1385,7 @@ export default function SendPage() {
                           </div>
                         </div>
                         <div className="text-right">
-                          <div className="text-sm font-bold text-slate-900">{Math.round(progress)}%</div>
+                          <div className="text-sm font-bold text-slate-900">{Math.floor(progress)}%</div>
                           <div className="text-xs text-blue-500/70 font-mono">{formatSpeed(speedList[idx] || 0)}</div>
                         </div>
                       </div>

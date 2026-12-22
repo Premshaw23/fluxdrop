@@ -11,6 +11,7 @@ const QRScanner = dynamic(() => import("./QRScanner"), {
   ),
 });
 
+import { ZIP_LIMIT, clearAbandonedFiles } from "@/lib/transfer/IncomingFile";
 import JSZip from "jszip";
 import { ArrowLeft, Download, Check, Wifi, Monitor } from "lucide-react";
 import Link from "next/link";
@@ -55,10 +56,6 @@ export default function ReceivePage() {
   const [receivedFiles, setReceivedFiles] = useState<(Blob | null)[]>([]);
   const [error, setError] = useState("");
   const [handshakeInProgress, setHandshakeInProgress] = useState(false);
-  const [fileDebugInfo, setFileDebugInfo] = useState<
-    Array<{ hash?: string; type?: string; size?: number; hex?: string }>
-  >([]);
-
   // Connection state
   const [resumeAvailable, setResumeAvailable] = useState(false);
   const [resumeInProgress, setResumeInProgress] = useState(false);
@@ -155,9 +152,10 @@ export default function ReceivePage() {
     };
   }, []);
 
-  // Cleanup on unmount - ONLY if transfer not complete
   useEffect(() => {
+    void clearAbandonedFiles().catch(() => {});
     return () => {
+      transferRef.current?.reset();
       // CRITICAL FIX: Only cleanup if files are NOT ready for download
       if (!filesReadyForDownloadRef.current) {
         if (signalingRef.current?.isConnected()) {
@@ -239,6 +237,9 @@ export default function ReceivePage() {
       return;
     }
 
+    transferRef.current?.reset();
+    transferRef.current = null;
+    sharedSecretRef.current = null;
     // Reset state
     setStep("connecting");
     setError("");
@@ -250,7 +251,7 @@ export default function ReceivePage() {
     setSpeedList([]);
     setTimeRemainingList([]);
     setReceivedFiles([]);
-    setFileDebugInfo([]);
+
     fileIndexRef.current = 0;
     transferCompleteRef.current = false;
     filesReadyForDownloadRef.current = false;
@@ -263,7 +264,8 @@ export default function ReceivePage() {
 
       await signaling.connect();
 
-      // Initialize WebRTC
+      // Buffer at most one sender window while the key exchange finishes.
+      const earlyFrames: ArrayBuffer[] = [];
       const rtc = new RTCConnection({
         onStateChange: (state) => {
           if (state === "failed" && !transferCompleteRef.current) {
@@ -272,7 +274,13 @@ export default function ReceivePage() {
         },
         onDataChannelOpen: () => { },
         onMessage: (data) => {
-          transferRef.current?.handleMessage(data);
+          if (rtcRef.current !== rtc) return;
+          if (transferRef.current) void transferRef.current.handleMessage(data);
+          else if (earlyFrames.length < 68) earlyFrames.push(data);
+          else {
+            rtc.close();
+            setError("Transfer started before setup finished. Please reconnect.");
+          }
         },
         onError: (err) => {
           // CRITICAL FIX: Don't show errors if transfer is complete
@@ -315,9 +323,6 @@ export default function ReceivePage() {
 
         // ✅ NEW: Setup callback to send binary data (for acks)
         transfer.setSendData((data) => {
-          console.log(
-            `[ReceivePage] Sending control message, bytes: ${data.byteLength}`
-          );
           return rtcRef.current?.send(data) ?? false;
         });
 
@@ -381,12 +386,6 @@ export default function ReceivePage() {
               ? prog.fileIndex
               : fileIndexRef.current;
 
-          console.log(
-            `[ReceivePage] Progress for file ${idx}: ${prog.percentage.toFixed(
-              1
-            )}%`
-          );
-
           setProgressList((prev) => {
             const updated = [...prev];
             updated[idx] = prog.percentage;
@@ -417,30 +416,6 @@ export default function ReceivePage() {
 
           // ✅ FIX: Update fileIndexRef IMMEDIATELY
           fileIndexRef.current = completedFileIndex + 1;
-
-          // Calculate hash for debugging
-          const arrayBuffer = await file.arrayBuffer();
-          const hashBuffer = await window.crypto.subtle.digest(
-            "SHA-256",
-            arrayBuffer
-          );
-          const hashB64 = btoa(
-            String.fromCharCode(...new Uint8Array(hashBuffer))
-          );
-          const hex = Array.from(new Uint8Array(arrayBuffer).slice(0, 16))
-            .map((b) => b.toString(16).padStart(2, "0"))
-            .join(" ");
-
-          setFileDebugInfo((prev) => {
-            const updated = [...prev];
-            updated[completedFileIndex] = {
-              hash: hashB64,
-              type: file.type,
-              size: file.size,
-              hex,
-            };
-            return updated;
-          });
 
           // Ensure metadata is set (especially if onMetadata was missed)
           setMetadataList((prev) => {
@@ -501,12 +476,15 @@ export default function ReceivePage() {
           if (transferCompleteRef.current) return;
           if (isMountedRef.current) setError(err.message);
         };
+        for (const frame of earlyFrames) void transfer.handleMessage(frame);
+        earlyFrames.length = 0;
       };
 
       // Wait for shared secret with timeout
       let attempts = 0;
       const maxAttempts = 100; // 5 seconds
       const waitForSharedSecret = () => {
+        if (rtcRef.current !== rtc || !isMountedRef.current) return;
         if (sharedSecretRef.current) {
           setHandshakeInProgress(false);
           setupTransferReceiver();
@@ -628,7 +606,7 @@ export default function ReceivePage() {
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
   };
 
   // Download completed files as ZIP
@@ -644,6 +622,10 @@ export default function ReceivePage() {
       return;
     }
 
+    if (completedFiles.reduce((sum, { file }) => sum + (file?.size ?? 0), 0) > ZIP_LIMIT) {
+      setError("Download large files individually. ZIP downloads are limited to 128 MB.");
+      return;
+    }
     const zip = new JSZip();
     completedFiles.forEach(({ file, idx }) => {
       const meta = metadataList[idx] || batchMetadata[idx];
@@ -660,7 +642,7 @@ export default function ReceivePage() {
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
   };
 
   // Reset for new transfer
@@ -670,12 +652,11 @@ export default function ReceivePage() {
       signalingRef.current.send({ type: "session-reset" });
     }
 
-    // Only close connections if transfer is not in progress
-    if (transferCompleteRef.current || !transferRef.current) {
-      rtcRef.current?.close();
-      signalingRef.current?.disconnect();
-    }
+    rtcRef.current?.close();
+    rtcRef.current = null;
+    signalingRef.current?.disconnect();
 
+    transferRef.current?.reset();
     // Reset all state
     setStep("enter-code");
     setBatchMetadata([]);
@@ -684,13 +665,15 @@ export default function ReceivePage() {
     setSpeedList([]);
     setTimeRemainingList([]);
     setReceivedFiles([]);
-    setFileDebugInfo([]);
+
     setError("");
     setHandshakeInProgress(false);
     fileIndexRef.current = 0;
     transferCompleteRef.current = false;
     filesReadyForDownloadRef.current = false;
   };
+
+  const canZip = receivedFiles.reduce((sum, file) => sum + (file?.size ?? 0), 0) <= ZIP_LIMIT;
 
   return (
     <div className="min-h-screen bg-slate-50">
@@ -864,6 +847,10 @@ export default function ReceivePage() {
                   {receivedFiles.filter(Boolean).length} of{" "}
                   {batchMetadata.length || metadataList.length} complete
                 </p>
+                <p className="mt-2 text-sm text-slate-600">
+                  Keep both tabs open. Large files use temporary storage on this device.
+                  Download them before leaving this page.
+                </p>
               </div>
 
               <ul className="space-y-3">
@@ -990,7 +977,7 @@ export default function ReceivePage() {
               </div>
 
               {/* Download completed files button */}
-              {receivedFiles.filter(Boolean).length > 0 && (
+              {canZip && receivedFiles.filter(Boolean).length > 0 && (
                 <div className="mt-8">
                   <button
                     onClick={handleDownloadCompleted}
@@ -1117,7 +1104,7 @@ export default function ReceivePage() {
                 )}
 
               <div className="space-y-4">
-                {receivedFiles.filter(Boolean).length > 1 && (
+                {canZip && receivedFiles.filter(Boolean).length > 1 && (
                   <button
                     onClick={handleDownloadCompleted}
                     disabled={

@@ -135,7 +135,6 @@ export class RTCConnection {
     console.log('[RTCConnection][DEBUG] Creating data channel (sender)...');
     this.dataChannel = this.peerConnection.createDataChannel('fileTransfer', {
       ordered: true,
-      maxRetransmits: 3
     });
     if (this.dataChannel) {
       console.log('[RTCConnection][DEBUG] Data channel object:', this.dataChannel);
@@ -178,8 +177,6 @@ export class RTCConnection {
     };
 
     this.dataChannel.onmessage = (event) => {
-      console.log('[RTCConnection][DEBUG] Data channel onmessage event');
-      console.log('[RTCConnection] Data channel received message, bytes:', event.data?.byteLength);
       if (event.data instanceof ArrayBuffer) {
         this.config.onMessage?.(event.data);
       } else {
@@ -242,7 +239,6 @@ export class RTCConnection {
       if (data instanceof ArrayBuffer) {
         // Send ArrayBuffer directly
         this.dataChannel.send(data);
-        console.log('[RTCConnection] Sent ArrayBuffer, bytes:', data.byteLength);
       } else if (data instanceof Uint8Array) {
         // Handle TypedArray views correctly
         let bufferToSend: ArrayBuffer;
@@ -255,7 +251,6 @@ export class RTCConnection {
           bufferToSend = data.buffer as ArrayBuffer;
         }
         this.dataChannel.send(bufferToSend);
-        console.log('[RTCConnection] Sent Uint8Array as ArrayBuffer, bytes:', data.byteLength);
       } else {
         const err = new Error('Unsupported data type for send');
         console.error('❌ Send failed:', err);

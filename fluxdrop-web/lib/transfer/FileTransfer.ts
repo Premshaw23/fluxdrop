@@ -1,22 +1,18 @@
-// KEY FIXES:
-// 1. Batch ACKs to reduce message overhead
-// 2. Smarter resume request throttling
-// 3. Better tracking of in-flight chunks
-// 4. Reduced proactive check aggressiveness
-
+import { IncomingFile, MEMORY_LIMIT } from "./IncomingFile";
 import { encryptAESGCM, sha256, decryptAESGCM } from "../crypto/crypto";
 
 export interface BatchMetadata {
   files: FileMetadata[];
 }
 
-export let CHUNK_SIZE = 192 * 1024;
+export let CHUNK_SIZE = 60 * 1024;
 
 export interface FileMetadata {
   name: string;
   size: number;
   type: string;
   chunks: number;
+  chunkSize?: number;
   relativePath?: string;
   fileIndex?: number;
 }
@@ -38,6 +34,7 @@ type RelativePathFile = File & {
 
 interface ChunkMessage {
   type:
+    | "transfer-error"
     | "batch-metadata"
     | "metadata"
     | "chunk"
@@ -70,25 +67,19 @@ export class FileTransferSender {
   private connectionType: string = "";
   private transferSuccess: boolean = false;
   private minChunkDelayMs: number = 0;
-  private chunkBuffer: Array<ArrayBuffer | null> = [];
-  private maxBufferedChunks: number = 20; // ✅ INCREASED from 10 to 20
+  private lastProgress = 0;
   private acknowledgedChunks: Set<number> = new Set();
-  private unackedCountThreshold: number = 200; 
-  private bufferTrend: number[] = []; // ✅ NEW: Track last 5 buffer readings
-  private baseDelay: number = 0; // ✅ NEW: Adaptive delay component
   private chunkSendTimes: Map<string, number> = new Map(); // ✅ NEW: Track sent times
   private timeoutMonitorInterval: NodeJS.Timeout | null = null; // ✅ NEW: Monitor handle
   private encryptionKey: CryptoKey | null = null;
   private files: File[] = [];
   private _fileIndex = 0;
   private file: File | null = null;
-  private chunks: Blob[] = [];
+  private chunkCount = 0;
   private currentChunk = 0;
   private startTime = 0;
   private bytesSent = 0;
   private isCancelled = false;
-  private chunkRetryCounts: Record<number, number> = {};
-  private readonly maxChunkRetries = 3;
   private sentChunkBitmap: boolean[] = [];
   
   private fileTransitionInProgress: boolean = false;
@@ -187,7 +178,6 @@ export class FileTransferSender {
       this.chunkSendTimes.delete(key); // ✅ NEW: Clean up
     });
     
-    console.log(`[FileTransferSender] ✅ Batch ACK: ${chunkIndices.length} chunks for file ${fileIndex}`);
   }
 
   public handleChunkAck(fileIndex: number, chunkIndex: number) {
@@ -201,8 +191,8 @@ export class FileTransferSender {
 
   public handleAckAll(fileIndex: number) {
     if (fileIndex !== this._fileIndex) return;
-    if (this.chunks) {
-      for (let i = 0; i < this.chunks.length; i++) {
+    if (this.chunkCount) {
+      for (let i = 0; i < this.chunkCount; i++) {
         this.acknowledgedChunks.add(i);
         const key = `${fileIndex}-${i}`;
         this.chunksInFlight.delete(key);
@@ -219,14 +209,16 @@ export class FileTransferSender {
     const headerJson = decoder.decode(headerBytes);
     const header = JSON.parse(headerJson);
 
-    if (header.type === "chunk-ack") {
+    if (header.type === "transfer-error") {
+      this.fail(new Error("The receiver could not save the file. Check available storage."));
+    } else if (header.type === "chunk-ack") {
       this.handleChunkAck(header.fileIndex ?? this._fileIndex, header.chunkIndex);
     } else if (header.type === "batch-ack") {
       this.handleBatchAck(header.fileIndex ?? this._fileIndex, header.chunkIndices || []);
     } else if (header.type === "file-complete-ack") {
       this.handleFileCompleteAck(header.fileIndex ?? this._fileIndex);
     } else if (header.type === "resume-request") {
-      this.handleResumeRequest(header.fileIndex ?? this._fileIndex, header.missingChunks || []);
+      void this.handleResumeRequest(header.fileIndex ?? this._fileIndex, header.missingChunks || []).catch(this.fail);
     } else if (header.type === "ack-all") {
       this.handleAckAll(header.fileIndex ?? this._fileIndex);
     }
@@ -240,7 +232,8 @@ export class FileTransferSender {
       status.fileCompleteAckReceived = true;
     }
 
-    if (fileIndex === this._fileIndex) {
+    if (fileIndex === this._fileIndex && !this.isCancelled) {
+      this.onFileComplete?.(fileIndex);
       if (this.activeCheckInterval) {
         clearInterval(this.activeCheckInterval);
         this.activeCheckInterval = null;
@@ -268,7 +261,7 @@ export class FileTransferSender {
     if (status) status.allChunksAcked = true;
 
     this._fileIndex++;
-    this.startNextFile().finally(() => {
+    this.startNextFile().catch(this.fail).finally(() => {
       this.fileTransitionInProgress = false;
     });
   }
@@ -277,11 +270,11 @@ export class FileTransferSender {
     console.log(`[FileTransferSender] 📥 Resume request for file ${targetFileIndex}, chunks: ${missingChunks.length}`);
 
     if (targetFileIndex === this._fileIndex) {
-      if (!this.chunks || !this.file) {
+      if (!this.file) {
         console.error(`[FileTransferSender] Current file not loaded`);
         return;
       }
-      await this.resendChunksFromBlobs(targetFileIndex, missingChunks, this.chunks);
+      await this.resendChunksFromFile(targetFileIndex, missingChunks, this.file, CHUNK_SIZE);
       return;
     }
 
@@ -296,7 +289,7 @@ export class FileTransferSender {
       try {
         const testChunk = cached.file.slice(0, Math.min(1024, cached.file.size));
         await testChunk.arrayBuffer();
-      } catch (e) {
+      } catch {
         console.error(`[FileTransferSender] ❌ Cache corrupted for file ${targetFileIndex}`);
         this.fileCache.delete(targetFileIndex);
         this.sendMessage({ type: "complete", fileIndex: targetFileIndex });
@@ -311,18 +304,6 @@ export class FileTransferSender {
     console.error(`[FileTransferSender] Invalid resume request for future file ${targetFileIndex}`);
   }
 
-  private async resendChunksFromBlobs(fileIndex: number, missingChunks: number[], chunks: Blob[]) {
-    const chunksToResend = await this.filterChunksToResend(fileIndex, missingChunks);
-    if (chunksToResend.length === 0) return;
-
-    for (const idx of chunksToResend) {
-      if (idx >= 0 && idx < chunks.length) {
-        const chunk = chunks[idx];
-        await this.encryptAndSendChunk(fileIndex, idx, chunk);
-      }
-    }
-  }
-
   private async resendChunksFromFile(fileIndex: number, missingChunks: number[], file: File, chunkSize: number) {
     const chunksToResend = await this.filterChunksToResend(fileIndex, missingChunks);
     if (chunksToResend.length === 0) return;
@@ -333,7 +314,12 @@ export class FileTransferSender {
       
       if (start < file.size) {
         const chunk = file.slice(start, end);
+        while (!this.isCancelled && this.getBufferedAmount() > 2 * 1024 ** 2) {
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        if (this.isCancelled) return;
         await this.encryptAndSendChunk(fileIndex, idx, chunk);
+        this.chunksInFlight.delete(fileIndex + "-" + idx);
       }
     }
   }
@@ -384,14 +370,6 @@ export class FileTransferSender {
       return [];
     }
 
-    const buffered = this.getBufferedAmount();
-    if (buffered > CHUNK_SIZE * 20) {
-      console.warn(`[FileTransferSender] High buffered amount (${buffered} bytes), delaying resends`);
-      setTimeout(() => this.handleResumeRequest(fileIndex, chunksToResend), 500);
-      return [];
-    }
-
-    console.log(`[FileTransferSender] 📤 Resending ${chunksToResend.length} chunks for file ${fileIndex}`);
     return chunksToResend;
   }
 
@@ -407,6 +385,7 @@ export class FileTransferSender {
       arrayBuffer = await encryptAESGCM(this.encryptionKey, arrayBuffer, iv as BufferSource);
     }
     
+    if (this.isCancelled) return;
     this.sendMessage({
       type: "chunk",
       chunkIndex,
@@ -416,11 +395,13 @@ export class FileTransferSender {
       hash: hashB64,
     });
     
-    const resendDelay = this.getBufferedAmount() > CHUNK_SIZE ? 100 : 30;
-    await new Promise(resolve => setTimeout(resolve, resendDelay));
   }
 
   public async startBatchTransfer(files: File[]) {
+    await this.sendBatch(files).catch(this.fail);
+  }
+
+  private async sendBatch(files: File[]) {
     this.files = files;
     this._fileIndex = 0;
 
@@ -441,6 +422,7 @@ export class FileTransferSender {
   }
 
   private async startNextFile() {
+    if (this.isCancelled) return;
     const windowWithConnection = window as Window & { currentConnectionType?: string };
     if (typeof windowWithConnection.currentConnectionType === "string") {
       this.connectionType = windowWithConnection.currentConnectionType;
@@ -465,7 +447,7 @@ export class FileTransferSender {
           name: this.file.name,
           size: this.file.size,
           type: this.file.type,
-          chunks: this.chunks.length,
+          chunks: this.chunkCount,
           relativePath: (this.file as RelativePathFile).webkitRelativePath || this.file.name,
           fileIndex: prevFileIndex,
         },
@@ -481,19 +463,17 @@ export class FileTransferSender {
 
     const file = this.files[this._fileIndex];
     this.file = file;
-    this.chunks = this.createChunks(file);
+    this.chunkCount = Math.ceil(file.size / CHUNK_SIZE);
     this.currentChunk = 0;
     this.bytesSent = 0;
     this.startTime = Date.now();
-    this.sentChunkBitmap = new Array(this.chunks.length).fill(false);
+    this.sentChunkBitmap = new Array(this.chunkCount).fill(false);
     this.acknowledgedChunks.clear();
-    this.chunkRetryCounts = {};
     this.chunkResendCounts.clear();
     this.lastResendTime.clear();
     this.chunksInFlight.clear(); 
     this.chunkSendTimes.clear(); // ✅ NEW
-    this.bufferTrend = []; // ✅ NEW
-    this.baseDelay = 0; // ✅ NEW
+    this.lastProgress = 0;
     this.fileTransitionInProgress = false;
 
     if (!this.timeoutMonitorInterval) {
@@ -507,18 +487,12 @@ export class FileTransferSender {
       completionTime: 0,
     });
 
-    this.chunkBuffer = new Array(this.chunks.length).fill(null);
-    for (let i = 0; i < Math.min(this.chunks.length, this.maxBufferedChunks); i++) {
-      this.chunks[i].arrayBuffer().then((buf) => {
-        this.chunkBuffer[i] = buf;
-      });
-    }
-
     const metadata: FileMetadata = {
       name: file.name,
       size: file.size,
       type: file.type,
-      chunks: this.chunks.length,
+      chunks: this.chunkCount,
+      chunkSize: CHUNK_SIZE,
       relativePath: (file as RelativePathFile).webkitRelativePath || file.name,
       fileIndex: this._fileIndex,
     };
@@ -527,161 +501,44 @@ export class FileTransferSender {
     await this.sendNextChunk();
   }
 
-  private createChunks(file: File): Blob[] {
-    const chunks: Blob[] = [];
-    let offset = 0;
-    while (offset < file.size) {
-      const end = Math.min(offset + CHUNK_SIZE, file.size);
-      const chunk = file.slice(offset, end);
-      chunks.push(chunk);
-      offset = end;
-    }
-    return chunks;
-  }
-
   private async sendNextChunk() {
-    if (this.isCancelled) return;
-
-    if (this.currentChunk >= this.chunks.length) {
-      console.log(`[FileTransferSender] All chunks sent for file ${this._fileIndex}`);
-
-      const status = this.fileCompletionStatus.get(this._fileIndex);
-      if (status) {
-        status.allChunksSent = true;
-        status.completionTime = Date.now();
+    const file = this.file!;
+    const index = this._fileIndex;
+    while (!this.isCancelled && index === this._fileIndex && this.currentChunk < this.chunkCount) {
+      if (this.getDataChannelState && this.getDataChannelState() !== "open") {
+        throw new Error("Transfer channel closed.");
       }
-
-      this.onFileComplete?.(this._fileIndex);
-      this.sendMessage({ type: "complete", fileIndex: this._fileIndex });
-
-      this.activeCheckInterval = setInterval(() => {
-        const ackedCount = this.acknowledgedChunks.size;
-        const totalChunks = this.chunks.length;
-
-        if (ackedCount >= totalChunks) {
-          console.log(`[FileTransferSender] ✅ All chunks for file ${this._fileIndex} acknowledged!`);
-          
-          if (this.activeCheckInterval) {
-            clearInterval(this.activeCheckInterval);
-            this.activeCheckInterval = null;
-          }
-          if (this.fileAckTimeout) {
-            clearTimeout(this.fileAckTimeout);
-            this.fileAckTimeout = null;
-          }
-          
-          this.transitionToNextFile();
-        }
-      }, 500);
-
-      this.fileAckTimeout = setTimeout(() => {
-        if (this.fileTransitionInProgress) return;
-        
-        if (this.activeCheckInterval) {
-          clearInterval(this.activeCheckInterval);
-          this.activeCheckInterval = null;
-        }
-        if (this.fileAckTimeout) {
-          clearTimeout(this.fileAckTimeout);
-          this.fileAckTimeout = null;
-        }
-        
-        console.warn(`[FileTransferSender] ⚠️ Timeout for file ${this._fileIndex}, proceeding`);
-        this.transitionToNextFile();
-      }, this.getFileTimeout(this.file!.size));
-
-      return;
-    }
-
-    const retryCount = this.chunkRetryCounts[this.currentChunk] || 0;
-    if (retryCount >= this.maxChunkRetries) {
-      this.onError?.(new Error(`Max retries reached for chunk ${this.currentChunk}`));
-      this.isCancelled = true;
-      return;
-    }
-
-    const sentButUnackedCount = this.currentChunk - this.acknowledgedChunks.size;
-    if (sentButUnackedCount > this.unackedCountThreshold) {
-      console.warn(`[FileTransferSender] ⏸️ Pausing: ${sentButUnackedCount} unacked chunks (threshold: ${this.unackedCountThreshold})`);
-      setTimeout(() => this.sendNextChunk(), 200);
-      return;
-    }
-
-    const buffered = this.getBufferedAmount();
-    if (buffered > CHUNK_SIZE * 30) {
-      setTimeout(() => this.sendNextChunk(), 50);
-      return;
-    }
-
-    let arrayBuffer: ArrayBuffer;
-    if (this.chunkBuffer[this.currentChunk]) {
-      arrayBuffer = this.chunkBuffer[this.currentChunk]!;
-    } else if (this.chunks[this.currentChunk]) {
-      arrayBuffer = await this.chunks[this.currentChunk].arrayBuffer();
-    } else {
-      console.error(`[FileTransferSender] Chunk missing at index ${this.currentChunk}`);
-      return;
-    }
-
-    if (this.currentChunk > 0) {
-      this.chunkBuffer[this.currentChunk - 1] = null;
-    }
-
-    const hashBuffer = await sha256(arrayBuffer);
-    const hashB64 = btoa(String.fromCharCode(...new Uint8Array(hashBuffer)));
-    let iv: Uint8Array | undefined = undefined;
-
-    if (this.encryptionKey) {
-      const ivRaw = window.crypto.getRandomValues(new Uint8Array(12));
-      iv = new Uint8Array(ivRaw.buffer.slice(0));
-      arrayBuffer = await encryptAESGCM(this.encryptionKey, arrayBuffer, iv as BufferSource);
-    }
-
-    this.sendMessage({
-      type: "chunk",
-      chunkIndex: this.currentChunk,
-      fileIndex: this._fileIndex,
-      data: arrayBuffer,
-      ...(iv ? { iv: Array.from(iv) } : {}),
-      hash: hashB64,
-    });
-
-    const key = `${this._fileIndex}-${this.currentChunk}`;
-    this.chunkSendTimes.set(key, Date.now()); // ✅ NEW: Track timing
-
-    this.bytesSent += arrayBuffer.byteLength;
-    this.sentChunkBitmap[this.currentChunk] = true;
-    
-    // Rolling buffer Load: load ahead by maxBufferedChunks
-    const nextToLoad = this.currentChunk + this.maxBufferedChunks;
-    if (nextToLoad < this.chunks.length && !this.chunkBuffer[nextToLoad]) {
-      this.chunks[nextToLoad].arrayBuffer().then((buf) => {
-        this.chunkBuffer[nextToLoad] = buf;
-      }).catch(e => console.error(`[Sender] Buffer load failed for chunk ${nextToLoad}`, e));
-    }
-
-    this.currentChunk++;
-    this.updateProgress();
-
-    // 📈 Adaptive Speed Control
-    const currentBuffered = this.getBufferedAmount();
-    this.bufferTrend.push(currentBuffered);
-    if (this.bufferTrend.length > 5) this.bufferTrend.shift();
-
-    if (this.bufferTrend.length >= 3) {
-      const avgRecent = this.bufferTrend.slice(-2).reduce((a, b) => a + b) / 2;
-      const avgOlder = this.bufferTrend.slice(0, -2).reduce((a, b) => a + b) / (this.bufferTrend.length - 2);
-      
-      if (avgRecent > avgOlder * 1.1) {
-        this.baseDelay = Math.min(this.baseDelay + 5, 50);
-      } else if (avgRecent < avgOlder * 0.9) {
-        this.baseDelay = Math.max(this.baseDelay - 2, 0);
+      // Limit both the local RTC queue and unconfirmed receiver writes.
+      if (this.getBufferedAmount() > 2 * 1024 ** 2 ||
+          this.currentChunk - this.acknowledgedChunks.size >= 64) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+        continue;
       }
+      const start = this.currentChunk * CHUNK_SIZE;
+      const chunk = file.slice(start, start + CHUNK_SIZE);
+      await this.encryptAndSendChunk(index, this.currentChunk, chunk);
+      if (this.isCancelled || index !== this._fileIndex) return;
+      this.chunkSendTimes.set(index + "-" + this.currentChunk, Date.now());
+      this.sentChunkBitmap[this.currentChunk++] = true;
+      this.bytesSent += chunk.size;
+      if (Date.now() - this.lastProgress >= 100 || this.currentChunk === this.chunkCount) {
+        this.lastProgress = Date.now();
+        this.updateProgress();
+      }
+      if (this.minChunkDelayMs) await new Promise(resolve => setTimeout(resolve, this.minChunkDelayMs));
     }
-
-    const adaptiveDelay = this.minChunkDelayMs + this.baseDelay;
-    setTimeout(() => this.sendNextChunk(), adaptiveDelay);
+    if (this.isCancelled || index !== this._fileIndex) return;
+    this.fileAckTimeout = setTimeout(() => {
+      this.fail(new Error("The receiver did not confirm that the file was saved."));
+    }, this.getFileTimeout(file.size));
+    this.sendMessage({ type: "complete", fileIndex: index });
   }
+
+  private fail = (error: unknown) => {
+    if (this.isCancelled) return;
+    this.cancel();
+    this.onError?.(error instanceof Error ? error : new Error("Transfer failed."));
+  };
 
   private updateProgress() {
     if (!this.file) return;
@@ -692,11 +549,11 @@ export class FileTransferSender {
     const progress: TransferProgress = {
       bytesTransferred: this.bytesSent,
       totalBytes: this.file.size,
-      percentage: (this.bytesSent / this.file.size) * 100,
+      percentage: Math.min(99.9, (this.bytesSent / this.file.size) * 100),
       speed,
       timeRemaining,
       currentChunk: this.currentChunk,
-      totalChunks: this.chunks.length,
+      totalChunks: this.chunkCount,
       fileIndex: this._fileIndex,
     };
     this.onProgress?.(progress);
@@ -704,8 +561,7 @@ export class FileTransferSender {
 
   private sendMessage(message: ChunkMessage) {
     if (this.getDataChannelState && this.getDataChannelState() !== "open") {
-      setTimeout(() => this.sendNextChunk(), 500);
-      return;
+      throw new Error("Transfer channel closed.");
     }
 
     const encoder = new TextEncoder();
@@ -733,12 +589,12 @@ export class FileTransferSender {
       combined.set(new Uint8Array(headerLengthBuffer), 0);
       combined.set(header, 4);
       combined.set(dataBytes, 4 + header.length);
-      this.sendData(combined);
+      if (!this.sendData(combined)) throw new Error("Could not send file data.");
     } else {
       const combined = new Uint8Array(4 + header.length);
       combined.set(new Uint8Array(headerLengthBuffer), 0);
       combined.set(header, 4);
-      this.sendData(combined);
+      if (!this.sendData(combined)) throw new Error("Could not send file data.");
     }
   }
 
@@ -768,14 +624,14 @@ export class FileTransferSender {
           const [fileIdx, chunkIdx] = key.split('-').map(Number);
           if (fileIdx === this._fileIndex && !this.acknowledgedChunks.has(chunkIdx)) {
             timedOut.push(chunkIdx);
-            this.chunkSendTimes.delete(key);
+            this.chunkSendTimes.set(key, now);
           }
         }
       });
       
       if (timedOut.length > 0) {
         console.warn(`[FileTransferSender] ⏱️ ${timedOut.length} chunks timed out, triggering resend`);
-        this.handleResumeRequest(this._fileIndex, timedOut);
+        void this.handleResumeRequest(this._fileIndex, timedOut).catch(this.fail);
       }
     }, 2000);
   }
@@ -787,7 +643,9 @@ export class FileTransferSender {
 
 interface FileReceiverState {
   metadata: FileMetadata;
-  receivedChunks: Map<number, ArrayBuffer>;
+  storage: IncomingFile;
+  count: number;
+  lastProgress: number;
   receivedChunkBitmap: boolean[];
   bytesReceived: number;
   startTime: number;
@@ -861,7 +719,6 @@ export class FileTransferReceiver {
 
   private sendBatchAck(fileIndex: number, chunkIndices: number[]) {
     if (chunkIndices.length === 0) return;
-    console.log(`[FileTransferReceiver] 📤 Sending batch ACK: ${chunkIndices.length} chunks`);
     this.sendControlMessage({ type: "batch-ack", fileIndex, chunkIndices });
   }
 
@@ -869,14 +726,41 @@ export class FileTransferReceiver {
     this.sendControlMessage({ type: "ack-all", fileIndex });
   }
 
-  async handleMessage(data: ArrayBuffer) {
+  private queue = Promise.resolve();
+  private stopped = false;
+  private files = new Set<IncomingFile>();
+  private completed = new Set<IncomingFile>();
+  private memoryUsed = 0;
+
+  handleMessage(data: ArrayBuffer) {
+    // Preserve RTC ordering across asynchronous decrypts and disk operations.
+    if (this.stopped) return this.queue;
+    this.queue = this.queue.then(async () => {
+      if (!this.stopped) await this.processMessage(data);
+    }).catch(error => {
+      if (this.stopped) return;
+      this.stopped = true;
+      for (const file of this.files) {
+        if (!this.completed.has(file)) {
+          this.files.delete(file);
+          void file.dispose();
+        }
+      }
+      this.fileStates.clear();
+      this.sendControlMessage({ type: "transfer-error" });
+      this.onError?.(error instanceof Error ? error : new Error("Unable to save incoming file."));
+    });
+    return this.queue;
+  }
+
+  private async processMessage(data: ArrayBuffer) {
     const message = this.parseMessage(data);
     switch (message.type) {
       case "batch-metadata":
         this.handleBatchMetadata(message.batchMetadata!);
         break;
       case "metadata":
-        this.handleMetadata(message.metadata!);
+        await this.handleMetadata(message.metadata!);
         break;
       case "chunk":
         await this.handleChunk(
@@ -915,11 +799,22 @@ export class FileTransferReceiver {
     this.onBatchMetadata?.({ files: this.batchMetadata });
   }
 
-  private handleMetadata(metadata: FileMetadata) {
+  private async handleMetadata(metadata: FileMetadata) {
+    const stride = metadata.chunkSize ?? 192 * 1024;
+    if (!Number.isSafeInteger(metadata.size) || metadata.size < 0 ||
+        !Number.isSafeInteger(stride) || stride <= 0 || metadata.chunks > 1_000_000 ||
+        Math.ceil(metadata.size / stride) !== metadata.chunks) {
+      throw new Error("Invalid transfer size.");
+    }
+    const storage = new IncomingFile(metadata.size, stride);
+    this.files.add(storage);
+    if (this.memoryUsed + metadata.size > MEMORY_LIMIT) await storage.openDisk();
+    else this.memoryUsed += metadata.size;
+    if (this.stopped) return;
     const fileIndex = metadata.fileIndex ?? 0;
     this.fileStates.set(fileIndex, {
       metadata,
-      receivedChunks: new Map(),
+      storage, count: 0, lastProgress: 0,
       receivedChunkBitmap: new Array(metadata.chunks).fill(false),
       bytesReceived: 0,
       startTime: Date.now(),
@@ -963,7 +858,7 @@ export class FileTransferReceiver {
     if (this.decryptionKey && iv) {
       try {
         chunkData = await decryptAESGCM(this.decryptionKey, data, new Uint8Array(iv));
-      } catch (e) {
+      } catch {
         console.error(`[FileTransferReceiver] Decryption failed for chunk ${chunkIndex}`);
         setTimeout(() => {
           this.sendControlMessage({ type: "resume-request", missingChunks: [chunkIndex], fileIndex });
@@ -986,7 +881,9 @@ export class FileTransferReceiver {
       }
     }
 
-    state.receivedChunks.set(chunkIndex, chunkData);
+    await state.storage.write(chunkIndex, chunkData);
+    if (this.stopped) return;
+    state.count++;
     state.receivedChunkBitmap[chunkIndex] = true;
     state.bytesReceived += chunkData.byteLength;
     state.highestChunkReceived = Math.max(state.highestChunkReceived, chunkIndex);
@@ -1007,9 +904,12 @@ export class FileTransferReceiver {
       this.flushAckBatch(fileIndex, state);
     }
 
-    this.updateProgress(fileIndex, state);
+    if (now - state.lastProgress >= 100 || state.count === state.metadata.chunks) {
+      state.lastProgress = now;
+      this.updateProgress(fileIndex, state);
+    }
 
-    if (state.receivedChunkBitmap.every(Boolean)) {
+    if (state.count === state.metadata.chunks) {
       console.log(`[FileTransferReceiver] ✅ All chunks received for file ${fileIndex}`);
       
       this.flushAckBatch(fileIndex, state);
@@ -1045,7 +945,7 @@ export class FileTransferReceiver {
     
     this.lastProactiveCheckTime.set(fileIndex, now);
     
-    const receivedCount = state.receivedChunkBitmap.filter(Boolean).length;
+    const receivedCount = state.count;
     const totalChunks = state.metadata.chunks;
     const highestReceived = state.highestChunkReceived;
     
@@ -1089,7 +989,7 @@ export class FileTransferReceiver {
       percentage: (state.bytesReceived / state.metadata.size) * 100,
       speed,
       timeRemaining,
-      currentChunk: state.receivedChunks.size,
+      currentChunk: state.count,
       totalChunks: state.metadata.chunks,
       fileIndex,
     };
@@ -1105,7 +1005,7 @@ export class FileTransferReceiver {
 
     this.flushAckBatch(fileIndex, state);
 
-    if (state.receivedChunkBitmap.every(Boolean)) {
+    if (state.count === state.metadata.chunks) {
       console.log(`[FileTransferReceiver] ✅ All chunks present, completing file ${fileIndex}`);
       await this.completeFile(fileIndex, state);
       return;
@@ -1116,7 +1016,7 @@ export class FileTransferReceiver {
     if (retryCount >= this.MAX_FILE_RESUME_RETRIES) {
       console.error(`[FileTransferReceiver] ❌ Max retries reached for file ${fileIndex}`);
       
-      const receivedCount = state.receivedChunkBitmap.filter(Boolean).length;
+      const receivedCount = state.count;
       const receivedPercent = (receivedCount / state.metadata.chunks) * 100;
       
       this.onError?.(new Error(`Transfer incomplete: only received ${receivedPercent.toFixed(1)}% of file ${state.metadata.name}`));
@@ -1173,33 +1073,12 @@ export class FileTransferReceiver {
 
     this.flushAckBatch(fileIndex, state);
 
-    // Assemble chunks
-    const chunks: ArrayBuffer[] = [];
-    for (let i = 0; i < state.metadata.chunks; i++) {
-      const chunk = state.receivedChunks.get(i);
-      if (!chunk) {
-        console.error(`[FileTransferReceiver] ❌ Missing chunk ${i} during completion`);
-        state.completeFileInProgress = false;
-        
-        // Request missing chunk specifically
-        this.sendControlMessage({ 
-          type: "resume-request", 
-          missingChunks: [i], 
-          fileIndex 
-        });
-        return;
-      }
-      chunks.push(chunk);
-    }
-
-    const blob = new Blob(chunks, { type: state.metadata.type });
+    const blob = await state.storage.finish(state.metadata.type);
+    if (this.stopped) return;
 
     // Size verification
     if (blob.size !== state.metadata.size) {
-      console.error(`[FileTransferReceiver] ❌ Size mismatch: expected ${state.metadata.size}, got ${blob.size}`);
-      this.onError?.(new Error(`Size mismatch for ${state.metadata.name}`));
-      state.completeFileInProgress = false;
-      return;
+      throw new Error("Saved file size does not match the sender.");
     }
 
     console.log(`[FileTransferReceiver] ✅ File ${fileIndex} complete: ${state.metadata.name} (${blob.size} bytes)`);
@@ -1207,17 +1086,18 @@ export class FileTransferReceiver {
     // CRITICAL: Send ACK AFTER blob is ready
     this.sendControlMessage({ type: "file-complete-ack", fileIndex });
     
-    // Small delay to ensure ACK is sent before callback
-    await new Promise(resolve => setTimeout(resolve, 100));
-    
+    this.completed.add(state.storage);
     this.onComplete?.(blob, fileIndex);
-    
-    // Clean up
-    state.receivedChunks.clear();
     this.fileStates.delete(fileIndex);
   }
 
   reset() {
+    this.stopped = true;
+    void this.queue.finally(async () => {
+      await Promise.all([...this.files].map(file => file.dispose()));
+      this.files.clear();
+      this.completed.clear();
+    });
     this.batchMetadata = [];
     this.fileStates.clear();
     this.lastProactiveCheckTime.clear();
