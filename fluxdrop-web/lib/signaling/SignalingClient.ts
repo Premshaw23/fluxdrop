@@ -17,7 +17,27 @@ export class SignalingClient {
   private ws: WebSocket | null = null;
   private messageHandlers = new Map<string, MessageHandler[]>();
   private reconnectAttempts = 0;
-  private maxReconnectAttempts = 5;
+  private pairing?: { code: string; role: string; token: string };
+  private retryTimer?: ReturnType<typeof setTimeout>;
+  private attached = false;
+  private heartbeat?: ReturnType<typeof setTimeout>;
+
+  private watchSocket() {
+    clearTimeout(this.heartbeat);
+    const socket = this.ws;
+    this.heartbeat = setTimeout(() => {
+      if (socket && socket === this.ws) {
+        this.ws = null;
+        this.attached = false;
+        socket.close();
+        this.attemptReconnect();
+      }
+    }, 65000);
+  }
+
+  canRecover() { return !!this.pairing && this.attached && this.isConnected(); }
+  hasPairing() { return !!this.pairing; }
+
   private reconnectDelay = 1000;
 
   public onOpen?: () => void;
@@ -27,11 +47,23 @@ export class SignalingClient {
   constructor(private url: string) {}
 
   connect(): Promise<void> {
+    clearTimeout(this.retryTimer);
+    if (this.isConnected()) return Promise.resolve();
     return new Promise((resolve, reject) => {
       try {
-        this.ws = new WebSocket(this.url);
+        const socket = new WebSocket(this.url);
+        this.ws = socket;
+        const timeout = setTimeout(() => {
+          if (socket.readyState === WebSocket.CONNECTING) socket.close();
+        }, 10000);
 
         this.ws.onopen = () => {
+          clearTimeout(timeout);
+          if (socket !== this.ws) return socket.close();
+          if (this.pairing) {
+            this.watchSocket();
+            this.send({ type: "reattach", ...this.pairing });
+          }
           console.log('🔗 Connected to signaling server');
           this.reconnectAttempts = 0;
           this.onOpen?.();
@@ -39,6 +71,7 @@ export class SignalingClient {
         };
 
         this.ws.onmessage = (event) => {
+          if (this.ws !== socket) return;
           try {
             const message = JSON.parse(event.data) as SignalingMessage;
             this.handleMessage(message);
@@ -54,6 +87,11 @@ export class SignalingClient {
         };
 
         this.ws.onclose = () => {
+          clearTimeout(timeout);
+          if (this.ws !== socket) return;
+          clearTimeout(this.heartbeat);
+          this.attached = false;
+          reject(new Error("Signaling connection closed"));
           console.log('🔌 Disconnected from signaling server');
           this.onClose?.();
           this.attemptReconnect();
@@ -65,23 +103,27 @@ export class SignalingClient {
   }
 
   private attemptReconnect() {
-    if (this.reconnectAttempts >= this.maxReconnectAttempts) {
-      console.error('❌ Max reconnection attempts reached');
-      return;
-    }
-
-    this.reconnectAttempts++;
-    const delay = this.reconnectDelay * Math.pow(2, this.reconnectAttempts - 1);
-
-    console.log(`🔄 Reconnecting in ${delay}ms (attempt ${this.reconnectAttempts}/${this.maxReconnectAttempts})`);
-
-    setTimeout(() => {
+    if (!this.pairing && this.reconnectAttempts >= 5) return;
+    const delay = Math.min(30000, this.reconnectDelay * 2 ** this.reconnectAttempts++);
+    this.retryTimer = setTimeout(() => {
       this.connect().catch(console.error);
     }, delay);
   }
 
   private handleMessage(message: SignalingMessage) {
-    console.log('📨 Received:', message.type);
+    if ((message.type === "session-created" || message.type === "session-joined") &&
+        typeof message.token === "string" && message.code) {
+      this.pairing = { code: message.code, token: message.token,
+        role: message.type === "session-created" ? "sender" : "receiver" };
+      this.attached = true;
+    }
+    if (this.pairing) this.watchSocket();
+    if (message.type === "heartbeat") return;
+    if (message.type === "reattached") this.attached = true;
+    if (message.type === "resume-expired") {
+      clearTimeout(this.heartbeat);
+      this.pairing = undefined;
+    }
 
     const handlers = this.messageHandlers.get(message.type);
     if (handlers && handlers.length > 0) {
@@ -179,6 +221,9 @@ export class SignalingClient {
   }
 
   disconnect() {
+    clearTimeout(this.heartbeat);
+    clearTimeout(this.retryTimer);
+    this.pairing = undefined;
     if (this.ws) {
       // Clear handlers to prevent reconnect/logging
       this.ws.onclose = null;
