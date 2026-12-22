@@ -27,6 +27,8 @@ export class SessionManager {
         const ttl = Math.floor(this.SESSION_TIMEOUT / 1000);
         for (let i = 0; i < 100; i++) {
             const code = Math.floor(100000 + Math.random() * 900000).toString();
+            if (this.sessions.has(code))
+                continue;
             try {
                 // Use reservedPrefix for code reservation (STRING)
                 const wasSet = await this.redis.setnx(this.reservedPrefix + code, 'reserved');
@@ -48,6 +50,7 @@ export class SessionManager {
         const session = {
             code,
             sender,
+            tokens: { sender: crypto.randomUUID(), receiver: crypto.randomUUID() },
             ...(senderName ? { senderName } : {}),
             createdAt: now,
             expiresAt: now + this.SESSION_TIMEOUT
@@ -86,6 +89,7 @@ export class SessionManager {
         if (!session || session.receiver)
             return false;
         session.receiver = receiver;
+        this.renew(session);
         try {
             await this.redis.hset(this.sessionPrefix + code, 'hasReceiver', 'true');
         }
@@ -94,27 +98,46 @@ export class SessionManager {
         }
         return true;
     }
-    async removeClient(code, role) {
-        const session = this.sessions.get(code);
-        if (!session)
+    // Keep a paired slot reserved while either peer reconnects. A lone
+    // survivor cannot extend the other peer's grace period indefinitely.
+    renew(session) {
+        session.expiresAt = (session.offlineSince ?? Date.now()) + 30 * 60_000;
+        const ttl = Math.max(1, Math.ceil((session.expiresAt - Date.now()) / 1000));
+        void this.redis.multi()
+            .expire(this.reservedPrefix + session.code, ttl)
+            .hset(this.sessionPrefix + session.code, "expiresAt", session.expiresAt)
+            .expire(this.sessionPrefix + session.code, ttl)
+            .exec().catch(error => console.error("Session renewal failed", error));
+    }
+    detach(code, role, socket) {
+        const session = this.getSession(code);
+        if (!session || session[role] !== socket || !session.receiver)
             return;
-        if (role === 'sender') {
-            await this.forceDelete(code);
+        session.offlineSince ??= Date.now();
+        this.renew(session);
+    }
+    reattach(code, role, token, socket) {
+        const session = this.getSession(code);
+        if (!session || !session[role] || session.tokens[role] !== token)
+            return false;
+        const previous = session[role];
+        session[role] = socket;
+        if (previous !== socket && previous?.readyState === WebSocket.OPEN)
+            previous.close();
+        if (session.receiver && session.sender.readyState === WebSocket.OPEN &&
+            session.receiver.readyState === WebSocket.OPEN) {
+            delete session.offlineSince;
+            this.renew(session);
         }
-        else {
-            delete session.receiver;
-            try {
-                await this.redis.hset(this.sessionPrefix + code, 'hasReceiver', 'false');
-            }
-            catch (error) {
-                console.error('Redis error during receiver removal:', error);
-            }
-        }
+        return true;
     }
     async cleanupExpired() {
         const now = Date.now();
         const expired = [];
         for (const [code, session] of this.sessions.entries()) {
+            if (session.receiver && !session.offlineSince && now < session.expiresAt &&
+                session.expiresAt - now < 25 * 60_000)
+                this.renew(session);
             if (now > session.expiresAt) {
                 expired.push(code);
                 if (session.sender.readyState === WebSocket.OPEN) {

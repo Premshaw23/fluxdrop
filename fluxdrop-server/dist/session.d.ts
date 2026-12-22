@@ -3,6 +3,11 @@ interface Session {
     code: string;
     sender: WebSocket;
     receiver?: WebSocket;
+    tokens: {
+        sender: string;
+        receiver: string;
+    };
+    offlineSince?: number;
     senderName?: string;
     createdAt: number;
     expiresAt: number;
@@ -18,10 +23,12 @@ export declare class SessionManager {
     createSession(code: string, sender: WebSocket, senderName?: string): Promise<Session>;
     getSession(code: string): Session | undefined;
     addReceiver(code: string, receiver: WebSocket): Promise<boolean>;
-    removeClient(code: string, role: 'sender' | 'receiver'): Promise<void>;
+    private renew;
+    detach(code: string, role: "sender" | "receiver", socket: WebSocket): void;
+    reattach(code: string, role: "sender" | "receiver", token: string, socket: WebSocket): boolean;
     cleanupExpired(): Promise<number>;
     getActiveSessionCount(): Promise<number>;
-    private forceDelete;
+    forceDelete(code: string): Promise<void>;
     shutdown(): Promise<void>;
 }
 export {};

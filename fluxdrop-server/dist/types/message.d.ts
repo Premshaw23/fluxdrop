@@ -1,5 +1,18 @@
 import { z } from 'zod';
 export declare const SignalingMessageSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
+    type: z.ZodLiteral<"reattach">;
+    code: z.ZodString;
+    role: z.ZodEnum<{
+        receiver: "receiver";
+        sender: "sender";
+    }>;
+    token: z.ZodString;
+}, z.core.$strip>, z.ZodObject<{
+    type: z.ZodLiteral<"recover">;
+    payload: z.ZodString;
+}, z.core.$strip>, z.ZodObject<{
+    type: z.ZodLiteral<"session-reset">;
+}, z.core.$strip>, z.ZodObject<{
     type: z.ZodLiteral<"create-session">;
     senderName: z.ZodOptional<z.ZodString>;
 }, z.core.$strip>, z.ZodObject<{
@@ -65,9 +78,9 @@ export declare function validateMessage(message: unknown): z.ZodSafeParseResult<
 } | {
     type: "discovery:announce";
     device: {
+        id?: string | undefined;
         name: string;
         type: string;
-        id?: string | undefined;
         model?: string | undefined;
     };
 } | {
@@ -79,6 +92,16 @@ export declare function validateMessage(message: unknown): z.ZodSafeParseResult<
     senderName?: string | undefined;
 } | {
     type: "session-cancel";
+} | {
+    type: "reattach";
+    code: string;
+    role: "receiver" | "sender";
+    token: string;
+} | {
+    type: "recover";
+    payload: string;
+} | {
+    type: "session-reset";
 }>;
 export type ServerMessage = {
     type: 'session-created';

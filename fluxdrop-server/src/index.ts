@@ -72,6 +72,18 @@ wss.on('connection', (ws: WebSocket, req) => {
       console.log('🔍 Headers:', JSON.stringify(req.headers));
   }
 
+  let alive = true;
+  ws.on("pong", () => { alive = true; });
+  const heartbeat = setInterval(() => {
+    if (!alive) return ws.terminate();
+    alive = false;
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.ping();
+      if (clients.get(ws)?.sessionCode) send(ws, { type: "heartbeat" });
+    }
+  }, 20_000);
+  ws.once("close", () => clearInterval(heartbeat));
+
   ws.on('message', async (data: Buffer) => {
     try {
       const rawMessage = JSON.parse(data.toString());
@@ -100,7 +112,7 @@ wss.on('connection', (ws: WebSocket, req) => {
         return;
       }
 
-      await handleMessage(ws, message);
+      await handleMessage(ws, validation.data);
     } catch (error) {
       console.error('Message handling error:', error);
       sendError(ws, 'Failed to process message');
@@ -112,19 +124,7 @@ wss.on('connection', (ws: WebSocket, req) => {
     if (client) {
       // 1. Cleanup Sessions
       if (client.sessionCode && client.role) {
-        const session = sessionManager.getSession(client.sessionCode);
-        await sessionManager.removeClient(client.sessionCode, client.role);
-        
-        if (session) {
-          const otherRole = client.role === 'sender' ? 'receiver' : 'sender';
-          const otherClient = session[otherRole];
-          if (otherClient && otherClient.readyState === WebSocket.OPEN) {
-            send(otherClient, { type: 'peer-disconnected' });
-            if (client.role === 'sender') {
-              otherClient.close(1000, 'Sender disconnected');
-            }
-          }
-        }
+        sessionManager.detach(client.sessionCode, client.role, ws);
       }
 
       // 2. Cleanup Discovery
@@ -227,6 +227,20 @@ async function handleMessage(ws: WebSocket, message: SignalingMessage) {
   if (!client) return;
 
   switch (message.type) {
+    case "reattach": {
+      const { code, role, token } = message;
+      if (client.sessionCode || !sessionManager.reattach(code, role, token, ws)) {
+        send(ws, { type: "resume-expired" });
+        return;
+      }
+      client.sessionCode = code;
+      client.role = role;
+      send(ws, { type: "reattached" });
+      break;
+    }
+    case "recover":
+      await handleSignaling(ws, client, message);
+      break;
     case 'create-session':
       await handleCreateSession(ws, client);
       break;
@@ -242,6 +256,7 @@ async function handleMessage(ws: WebSocket, message: SignalingMessage) {
       await handleSignaling(ws, client, message);
       break;
     
+    case 'session-reset':
     case 'session-cancel':
       await handleSessionCancel(ws, client);
       break;
@@ -258,6 +273,7 @@ async function handleCreateSession(ws: WebSocket, client: ClientConnection) {
   client.role = 'sender';
   send(ws, {
     type: 'session-created',
+    token: session.tokens.sender,
     code,
     expiresIn: 300 // 5 minutes
   });
@@ -266,7 +282,7 @@ async function handleCreateSession(ws: WebSocket, client: ClientConnection) {
 
 async function handleJoinSession(ws: WebSocket, client: ClientConnection, code: string) {
   const session = sessionManager.getSession(code);
-  if (!session) {
+  if (!session || session.sender.readyState !== WebSocket.OPEN) {
     sendError(ws, 'Session not found or expired');
     return;
   }
@@ -282,7 +298,7 @@ async function handleJoinSession(ws: WebSocket, client: ClientConnection, code: 
   client.sessionCode = code;
   client.role = 'receiver';
   // Notify both parties
-  send(ws, { type: 'session-joined', code });
+  send(ws, { type: 'session-joined', code, token: session.tokens.receiver });
   send(session.sender, { type: 'peer-joined' });
   console.log(`🤝 Receiver joined session: ${code}`);
 }
@@ -291,7 +307,7 @@ async function handleSessionCancel(ws: WebSocket, client: ClientConnection) {
   if (!client.sessionCode || !client.role) return;
 
   const session = sessionManager.getSession(client.sessionCode);
-  if (!session) return;
+  if (!session || session[client.role] !== ws) return;
 
   console.log(`❌ Session cancelled by ${client.role}: ${client.sessionCode}`);
   
@@ -304,7 +320,7 @@ async function handleSessionCancel(ws: WebSocket, client: ClientConnection) {
   }
 
   // Remove the session
-  await sessionManager.removeClient(client.sessionCode, client.role);
+  await sessionManager.forceDelete(client.sessionCode);
 }
 
 async function handleSignaling(ws: WebSocket, client: ClientConnection, message: SignalingMessage) {
@@ -319,6 +335,7 @@ async function handleSignaling(ws: WebSocket, client: ClientConnection, message:
     return;
   }
   
+  if (session[client.role] !== ws) return;
   // Forward to the other peer
   const targetRole = client.role === 'sender' ? 'receiver' : 'sender';
   const targetClient = session[targetRole];

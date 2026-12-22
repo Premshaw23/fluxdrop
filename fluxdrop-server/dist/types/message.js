@@ -51,6 +51,10 @@ const SessionCancelSchema = z.object({
     type: z.literal("session-cancel"),
 });
 export const SignalingMessageSchema = z.discriminatedUnion("type", [
+    z.object({ type: z.literal("reattach"), code: z.string().regex(/^\d{6}$/),
+        role: z.enum(["sender", "receiver"]), token: z.string().uuid() }),
+    z.object({ type: z.literal("recover"), payload: z.string().max(131072) }),
+    z.object({ type: z.literal("session-reset") }),
     CreateSessionSchema,
     JoinSessionSchema,
     OfferSchema,
