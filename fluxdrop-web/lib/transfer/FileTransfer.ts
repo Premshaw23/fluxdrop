@@ -1,6 +1,14 @@
 import { IncomingFile, MEMORY_LIMIT } from "./IncomingFile";
 import { encryptAESGCM, sha256, decryptAESGCM } from "../crypto/crypto";
 
+export interface Checkpoint {
+  fileIndex: number;
+  manifestReady: boolean;
+  active: boolean;
+  nextChunk: number;
+  chunkSize: number;
+}
+
 export interface BatchMetadata {
   more?: boolean;
   files: FileMetadata[];
@@ -69,6 +77,7 @@ export class FileTransferSender {
   private transferSuccess: boolean = false;
   private minChunkDelayMs: number = 0;
   private lastProgress = 0;
+  private resumedBytes = 0;
   private acknowledgedChunks: Set<number> = new Set();
   private chunkSendTimes: Map<string, number> = new Map(); // ✅ NEW: Track sent times
   private timeoutMonitorInterval: NodeJS.Timeout | null = null; // ✅ NEW: Monitor handle
@@ -438,7 +447,22 @@ export class FileTransferSender {
     await this.startNextFile();
   }
 
-  private async startNextFile() {
+  // Use a new sender per connection so cancelled reads cannot enter the new loop.
+  async resume(files: File[], point: Checkpoint) {
+    const { fileIndex, nextChunk, active, manifestReady, chunkSize } = point;
+    if (!Number.isSafeInteger(fileIndex) || fileIndex < 0 || fileIndex > files.length ||
+        !Number.isSafeInteger(nextChunk) || nextChunk < 0 || chunkSize !== CHUNK_SIZE ||
+        (!manifestReady && (fileIndex !== 0 || active)) || (!active && nextChunk !== 0) ||
+        (active && (!files[fileIndex] || nextChunk > Math.ceil(files[fileIndex].size / CHUNK_SIZE)))) {
+      throw new Error("Inconsistent transfer checkpoint.");
+    }
+    if (!manifestReady) return this.startBatchTransfer(files);
+    this.files = files;
+    this._fileIndex = fileIndex;
+    await this.startNextFile(active ? nextChunk : undefined).catch(this.fail);
+  }
+
+  private async startNextFile(resumeAt?: number) {
     if (this.isCancelled) return;
     const windowWithConnection = window as Window & { currentConnectionType?: string };
     if (typeof windowWithConnection.currentConnectionType === "string") {
@@ -483,6 +507,7 @@ export class FileTransferSender {
     this.chunkCount = Math.ceil(file.size / CHUNK_SIZE);
     this.currentChunk = 0;
     this.bytesSent = 0;
+    this.resumedBytes = 0;
     this.startTime = Date.now();
     this.sentChunkBitmap = new Array(this.chunkCount).fill(false);
     this.acknowledgedChunks.clear();
@@ -514,7 +539,15 @@ export class FileTransferSender {
       fileIndex: this._fileIndex,
     };
 
-    this.sendMessage({ type: "metadata", metadata });
+    if (resumeAt === undefined) {
+      this.sendMessage({ type: "metadata", metadata });
+    } else {
+      this.currentChunk = resumeAt;
+      this.bytesSent = Math.min(file.size, resumeAt * CHUNK_SIZE);
+      this.resumedBytes = this.bytesSent;
+      this.sentChunkBitmap.fill(true, 0, resumeAt);
+      for (let i = 0; i < resumeAt; i++) this.acknowledgedChunks.add(i);
+    }
     await this.sendNextChunk();
   }
 
@@ -560,7 +593,7 @@ export class FileTransferSender {
   private updateProgress() {
     if (!this.file) return;
     const elapsed = (Date.now() - this.startTime) / 1000;
-    const speed = elapsed > 0 ? this.bytesSent / elapsed : 0;
+    const speed = elapsed > 0 ? (this.bytesSent - this.resumedBytes) / elapsed : 0;
     const remaining = this.file.size - this.bytesSent;
     const timeRemaining = speed > 0 ? remaining / speed : 0;
     const progress: TransferProgress = {
@@ -743,6 +776,23 @@ export class FileTransferReceiver {
     this.sendControlMessage({ type: "ack-all", fileIndex });
   }
 
+  private manifestReady = false;
+
+  async checkpoint(): Promise<Checkpoint> {
+    // Called after the old channel is detached. Include writes already queued.
+    await this.queue;
+    if (this.stopped) throw new Error("Receiver storage is no longer available.");
+    if (!this.manifestReady) this.batchMetadata = [];
+    const fileIndex = this.completed.size;
+    const state = this.fileStates.get(fileIndex);
+    const gap = state?.receivedChunkBitmap.indexOf(false) ?? 0;
+    return {
+      fileIndex, manifestReady: this.manifestReady, active: !!state,
+      nextChunk: gap < 0 ? state!.metadata.chunks : gap,
+      chunkSize: state?.metadata.chunkSize ?? CHUNK_SIZE,
+    };
+  }
+
   private queue = Promise.resolve();
   private stopped = false;
   private files = new Set<IncomingFile>();
@@ -813,6 +863,7 @@ export class FileTransferReceiver {
       this.batchMetadata.push({ ...file, fileIndex: file.fileIndex ?? this.batchMetadata.length });
     }
     if (batchMetadata.more) return;
+    this.manifestReady = true;
     this.onBatchMetadata?.({ files: this.batchMetadata });
   }
 
@@ -1101,9 +1152,8 @@ export class FileTransferReceiver {
     console.log(`[FileTransferReceiver] ✅ File ${fileIndex} complete: ${state.metadata.name} (${blob.size} bytes)`);
 
     // CRITICAL: Send ACK AFTER blob is ready
-    this.sendControlMessage({ type: "file-complete-ack", fileIndex });
-    
     this.completed.add(state.storage);
+    this.sendControlMessage({ type: "file-complete-ack", fileIndex });
     this.onComplete?.(blob, fileIndex);
     this.fileStates.delete(fileIndex);
   }
