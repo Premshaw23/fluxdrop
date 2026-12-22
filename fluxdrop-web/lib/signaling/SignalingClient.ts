@@ -1,6 +1,17 @@
 // fluxdrop-web/lib/signaling/SignalingClient.ts
 
-type MessageHandler = (message: any) => void;
+export interface SignalingMessage {
+  type: string;
+  publicKey?: string;
+  sdp?: string;
+  candidate?: RTCIceCandidateInit;
+  code?: string;
+  senderName?: string;
+  error?: string;
+  [key: string]: unknown;
+}
+
+type MessageHandler = (message: SignalingMessage) => void;
 
 export class SignalingClient {
   private ws: WebSocket | null = null;
@@ -29,7 +40,7 @@ export class SignalingClient {
 
         this.ws.onmessage = (event) => {
           try {
-            const message = JSON.parse(event.data);
+            const message = JSON.parse(event.data) as SignalingMessage;
             this.handleMessage(message);
           } catch (error) {
             console.error('Failed to parse message:', error);
@@ -69,7 +80,7 @@ export class SignalingClient {
     }, delay);
   }
 
-  private handleMessage(message: any) {
+  private handleMessage(message: SignalingMessage) {
     console.log('📨 Received:', message.type);
 
     const handlers = this.messageHandlers.get(message.type);
@@ -94,7 +105,7 @@ export class SignalingClient {
     }
   }
 
-  send(message: any) {
+  send(message: SignalingMessage) {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       console.error('❌ Cannot send: WebSocket not connected');
       return false;
@@ -147,7 +158,7 @@ export class SignalingClient {
 
   // 🔍 Discovery Methods
 
-  announceDevice(device: any) {
+  announceDevice(device: Record<string, unknown>) {
     this.send({
       type: 'discovery:announce',
       device

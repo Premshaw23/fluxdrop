@@ -1,5 +1,5 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
-import { SignalingClient } from '../lib/signaling/SignalingClient';
+import { useState, useEffect, useRef } from 'react';
+import { SignalingClient, SignalingMessage } from '../lib/signaling/SignalingClient';
 import { useUserStore } from '../lib/store';
 
 export interface DiscoveredDevice {
@@ -27,9 +27,12 @@ export function useDiscovery({ signaling, deviceName, deviceType }: UseDiscovery
   useEffect(() => {
     if (!signaling) return;
 
-    const handlePeers = (message: any) => {
+    const handlePeers = (message: SignalingMessage) => {
       if (mountedRef.current) {
-        const sortedPeers = [...(message.peers || [])].sort((a, b) => {
+        const peers = Array.isArray(message.peers)
+          ? message.peers.filter((peer): peer is DiscoveredDevice => typeof peer === 'object' && peer !== null)
+          : [];
+        const sortedPeers = [...peers].sort((a, b) => {
           // Sort by name first for visual stability
           const nameCompare = (a.name || "").localeCompare(b.name || "");
           if (nameCompare !== 0) return nameCompare;
@@ -43,13 +46,13 @@ export function useDiscovery({ signaling, deviceName, deviceType }: UseDiscovery
       }
     };
 
-    const handleAnnounced = (message: any) => {
+    const handleAnnounced = (message: SignalingMessage) => {
       // Confirmation that we are announced, maybe trigger a refresh?
       // For now just log it
       console.log('✅ Device announced successfully:', message.device);
     };
 
-    const handleError = (message: any) => {
+    const handleError = (message: SignalingMessage) => {
       console.error('❌ Discovery Error:', message.error);
     };
 
