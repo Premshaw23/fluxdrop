@@ -1,105 +1,67 @@
-# FluxDrop 
+# FluxDrop
 
-<div align="center">
-  <img src="fluxdrop-web/public/og-image.png" alt="FluxDrop Banner" width="100%">
-  <br />
-  <p align="center">
-    <b>Instant, private, cross-device file sharing through your browser.</b>
-    <br />
-    <i>Powered by WebRTC, Next.js, and End-to-End Encryption.</i>
-  </p>
-  
-  <p align="center">
-    <img src="https://img.shields.io/badge/Next.js-14-black?style=for-the-badge&logo=next.js" alt="Next.js">
-    <img src="https://img.shields.io/badge/TypeScript-informational?style=for-the-badge&logo=typescript" alt="TypeScript">
-    <img src="https://img.shields.io/badge/WebRTC-P2P-orange?style=for-the-badge" alt="WebRTC">
-    <img src="https://img.shields.io/badge/Tailwind_CSS-38B2AC?style=for-the-badge&logo=tailwind-css" alt="Tailwind">
-  </p>
-</div>
+![FluxDrop](fluxdrop-web/public/og-image.png)
 
----
+Share files and folders between browsers without creating an account or installing an app. FluxDrop uses WebRTC to transfer encrypted file contents. The signaling server pairs devices and helps them reconnect.
 
-## 🚀 What is FluxDrop?
-**FluxDrop** is a browser-based, peer-to-peer file transfer system. No accounts, no installation, no storage—just instant, encrypted transfers between any devices. It uses **WebRTC** for direct data channels and **ECDH Key Exchange** to ensure only you and the receiver can access the files.
+## Send a folder and save it as one ZIP
 
----
+1. Open [FluxDrop](https://fluxdrop.app) on both devices.
+2. On the sender, choose **Send files → Select Folder**. Leave **Pack as ZIP Archive** unchecked for large folders. Choose **Send Now**.
+3. On the receiver, choose **Receive files** and enter the six-digit code or scan the QR code.
+4. Keep both tabs open. When **Transfer Complete** appears, choose **Download All as ZIP** above the file list. In desktop Chrome, choose where to save the archive and wait for confirmation.
 
-## ✨ Key Features
-- ⚡ **Zero Setup:** No accounts or apps needed. Just open the browser and share.
-- 🔒 **Maximum Privacy:** End-to-end encrypted. No file data ever touches our server.
-- 🚀 **LAN Speed:** Direct P2P transfers mean data moves as fast as your network allows.
-- 📱 **Universal:** Works on any modern browser across mobile, tablet, and desktop.
-- 🔗 **Easy Pairing:** Use 6-digit codes, QR codes, or direct links to connect peers.
+**Transfer Complete means the browser has received the files.** Save them before refreshing, closing the tab, or choosing **Receive More Files**. For a single file, use its **Download** button.
 
----
+### Which ZIP option should I use?
 
-## 🛠 Technical Stack
-| Frontend | Backend (Signaling) | Infrastructure |
-| :--- | :--- | :--- |
-| **Next.js 14** (App Router) | **Node.js 20** (TypeScript) | **Vercel** (Frontend) |
-| **Tailwind CSS** | **ws** (WebSocket) | **Railway** (Backend) |
-| **Zustand** (State Management) | **Upstash Redis** (Session) | **Metered.ca** (TURN/STUN) |
-| **WebCrypto API** (AES-GCM) | **Zod** (Validation) | |
+| Option | When to use it | Limits |
+| --- | --- | --- |
+| Direct transfer | Large files and folders, including projects with thousands of files | Depends on browser storage, free disk space and network conditions |
+| Pack as ZIP Archive | Create one archive on the sender before transfer | Up to 128 MiB and 1,000 files |
+| Download All as ZIP | Save a completed multi-file transfer, including every page and nested folder | Streams ZIP64 to disk with a supported save picker. The in-memory fallback allows up to 128 MiB and 1,000 files |
 
----
+For large ZIP downloads, use desktop Chrome on the receiving device from the start. The archive stores files without compression, so allow space for both the received data and the saved ZIP. Individual downloads remain available.
 
-## 📁 Project Structure
-- [**`fluxdrop-web/`**](./fluxdrop-web): The Next.js client interface.
-- [**`fluxdrop-server/`**](./fluxdrop-server): The Node.js signaling server for peer discovery.
+## If the connection drops
 
----
+Keep both original tabs open. FluxDrop tries to reconnect automatically. **Retry now** requests another attempt. The receiver reports its first missing chunk so the sender can skip completed files and continue the interrupted file.
 
-## 🚀 Quick Start (Development)
+The initial pairing code lasts five minutes. Active paired sessions renew automatically. A disconnected device has a 30-minute window to rejoin the same signaling server process. Refreshing a tab, restarting the server or canceling a transfer loses the pairing.
 
-### 1. Clone the repository
-```bash
-git clone https://github.com/Premshaw23/fluxdrop.git
-cd fluxdrop
-```
+## Run locally
 
-### 2. Setup Signaling Server
-```bash
+Use a recent Node.js release with npm and a running Redis instance. Development was tested with Node.js 26. From the repository root, open two terminals. Copy each environment template only on first setup.
+
+**Terminal 1 — signaling server**
+
+```sh
 cd fluxdrop-server
-npm install
+npm ci
+cp -n .env.example .env
 npm run dev
 ```
 
-### 3. Setup Web Frontend
-```bash
-cd ../fluxdrop-web
-npm install
+The template expects Redis at `redis://localhost:6379`. If using a hosted instance, set `REDIS_URL` in the server environment before starting.
+
+**Terminal 2 — web app**
+
+```sh
+cd fluxdrop-web
+npm ci
+cp -n .env.example .env.local
 npm run dev
-# Open http://localhost:3000
 ```
 
----
+Open [localhost:3000](http://localhost:3000) in two tabs. Use `ws://localhost:3001` for local signaling. For separate devices, configure a reachable HTTPS site and WSS endpoint.
 
-## 📖 Documentation
-For more detailed technical information, check the sub-folder documentation:
+## Architecture and deployment
 
-- 🏗️ **Core Logic**: [Architecture & Protocol](./fluxdrop-web/ARCHITECTURE.md)
-- 🔐 **Security**: [Security Model](./fluxdrop-web/SECURITY.md)
-- 📡 **Signaling**: [Redis Integration](./fluxdrop-server/REDIS.md)
-- 🔌 **API**: [WebSocket Protocol](./fluxdrop-web/API.md)
+The Next.js 16 client uses Web Crypto to derive a shared key with ECDH and encrypt file chunks with AES-256-GCM. The browsers rely on the signaling server to relay public keys correctly. WebRTC can use a TURN relay when a direct route is unavailable. The signaling server and Redis do not store file contents.
 
----
+Deploy the client and server together for compatible recovery messages. Configure the web origin in `ALLOWED_ORIGINS` and the public signaling URL in `NEXT_PUBLIC_SIGNALING_URL`. Keep Redis credentials on the server.
 
-## 🚀 Deployment Guide
-- **Frontend**: Deploy `fluxdrop-web` to **Vercel**.
-- **Backend**: Deploy `fluxdrop-server` to **Railway**.
-- **Redis**: Use **Upstash Redis** for ephemeral session storage.
-- **TURN**: Configure **Metered.ca** for network traversal (Symmetric NAT handles).
-
----
-
-## ⚠️ Known Limitations
-- **Safari Support**: Folder uploads are limited due to WebKit restrictions.
-- **File Size**: Most browsers have a ~2GB memory limit for blob handling.
-- **Persistence**: No transfer history is saved to ensure maximum privacy.
-
----
-
-<div align="center">
-  <b>Philosophy:</b> <i>"Be the best at one thing—instant, private file transfer."</i>
-</div>
-
+- [Web client setup, storage and tests](fluxdrop-web/README.md)
+- [Signaling server setup and session lifecycle](fluxdrop-server/README.md)
+- [Transfer recovery design and current implementation](fluxdrop-web/RESUMABLE_TRANSFERS.md)
+- [Architecture](fluxdrop-web/ARCHITECTURE.md) · [WebSocket protocol](fluxdrop-web/API.md) · [Security model](fluxdrop-web/SECURITY.md)
