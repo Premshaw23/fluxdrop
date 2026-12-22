@@ -25,9 +25,27 @@ export class RTCConnection {
   }
 
   
-  private reconnectAttempts = 0;
-  private maxReconnectAttempts = 3;
-  private reconnectDelay = 2000;
+  public interrupted?: () => void;
+  public restored?: () => void;
+  private grace?: ReturnType<typeof setTimeout>;
+
+  async gather() {
+    const peer = this.peerConnection!;
+    if (peer.iceGatheringState !== "complete") {
+      await new Promise<void>(resolve => {
+        const done = () => {
+          clearTimeout(timeout);
+          peer.removeEventListener("icegatheringstatechange", changed);
+          resolve();
+        };
+        const changed = () => { if (peer.iceGatheringState === "complete") done(); };
+        const timeout = setTimeout(done, 4000);
+        peer.addEventListener("icegatheringstatechange", changed);
+      });
+    }
+    if (peer !== this.peerConnection || !peer.localDescription) throw new Error("Superseded connection");
+    return peer.localDescription.sdp;
+  }
 
   async initialize(role: 'sender' | 'receiver') {
     const turnUsername = process.env.NEXT_PUBLIC_TURN_USERNAME || '';
@@ -99,35 +117,14 @@ export class RTCConnection {
         });
       }
 
-      // Detect connection drops and auto-reconnect
-      if (iceState === 'disconnected' || iceState === 'failed') {
-        console.warn('⚠️ Connection dropped. Attempting auto-reconnect...');
-        this.attemptReconnect(role);
+      clearTimeout(this.grace);
+      if (iceState === "failed") this.interrupted?.();
+      if (iceState === "disconnected") {
+        this.grace = setTimeout(() => this.interrupted?.(), 3000);
       }
     };
-
-    // Ensure receiver attaches data channel listener
-    if (role === 'receiver') {
-      this.setupDataChannelListener();
-    }
+    if (role === "receiver") this.setupDataChannelListener();
   }
-  private async attemptReconnect(role: 'sender' | 'receiver') {
-    if (this.reconnectAttempts >= this.maxReconnectAttempts) {
-      console.error('❌ Max reconnect attempts reached. Giving up.');
-      this.config.onError?.(new Error('Max reconnect attempts reached'));
-      return;
-    }
-    this.reconnectAttempts++;
-    console.log(`🔄 Reconnect attempt ${this.reconnectAttempts}/${this.maxReconnectAttempts}`);
-    // Close and re-initialize connection
-    this.close();
-    setTimeout(() => {
-      this.initialize(role);
-    }, this.reconnectDelay * this.reconnectAttempts);
-  }
-
-    // ...existing code...
-  // No stray closing brace here
 
   public async createDataChannel() {
     if (!this.peerConnection) throw new Error('Peer connection not initialized');
@@ -167,12 +164,14 @@ export class RTCConnection {
     this.dataChannel.onopen = () => {
       console.log('[RTCConnection][DEBUG] Data channel onopen event');
       console.log('✅ Data channel opened');
-      this.config.onDataChannelOpen?.();
+      if (this.restored) this.restored();
+      else this.config.onDataChannelOpen?.();
     };
 
     this.dataChannel.onclose = () => {
       console.log('[RTCConnection][DEBUG] Data channel onclose event');
       console.log('👋 Data channel closed');
+      this.interrupted?.();
       this.config.onDataChannelClose?.();
     };
 
@@ -187,7 +186,8 @@ export class RTCConnection {
     this.dataChannel.onerror = (error) => {
       console.log('[RTCConnection][DEBUG] Data channel onerror event');
       // console.error('❌ Data channel error:', error);
-      this.config.onError?.(new Error('Data channel error'));
+      if (this.interrupted) this.interrupted();
+      else this.config.onError?.(new Error('Data channel error'));
     };
   }
 
@@ -281,20 +281,22 @@ export class RTCConnection {
   }
 
   close() {
+    clearTimeout(this.grace);
+    this.restored = undefined;
     console.log('🔌 Closing connection...');
     
     if (this.dataChannel) {
+      this.dataChannel.onmessage = this.dataChannel.onopen = null;
+      this.dataChannel.onerror = this.dataChannel.onclose = null;
       this.dataChannel.close();
       this.dataChannel = null;
     }
 
     if (this.peerConnection) {
+      this.peerConnection.onicecandidate = this.peerConnection.ondatachannel = null;
+      this.peerConnection.oniceconnectionstatechange = null;
       this.peerConnection.close();
       this.peerConnection = null;
     }
   }
-    // Example integration for transfer state preservation
-    // Usage: Call these methods on reconnect to save/restore transfer progress
-    // sender.serializeState() to get current state
-    // sender.restoreState(state, file) to resume after reconnect
 }

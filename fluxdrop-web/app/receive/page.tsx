@@ -1,5 +1,7 @@
 "use client";
 
+import { Recovery } from "@/lib/transfer/Recovery";
+
 import { useEffect, useRef, useState, useCallback } from "react";
 import dynamic from "next/dynamic";
 const QRScanner = dynamic(() => import("./QRScanner"), {
@@ -60,7 +62,8 @@ export default function ReceivePage() {
   const [handshakeInProgress, setHandshakeInProgress] = useState(false);
   // Connection state
   const [resumeAvailable, setResumeAvailable] = useState(false);
-  const [resumeInProgress, setResumeInProgress] = useState(false);
+  const recoveryRef = useRef<Recovery | null>(null);
+  const [recoveryStatus, setRecoveryStatus] = useState("");
   const [connectionType, setConnectionType] = useState<string>("");
   const [connectionQuality, setConnectionQuality] = useState<string>("");
   const [isOffline, setIsOffline] = useState<boolean>(false);
@@ -151,6 +154,7 @@ export default function ReceivePage() {
     return () => {
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
+      recoveryRef.current?.dispose();
     };
   }, []);
 
@@ -158,7 +162,10 @@ export default function ReceivePage() {
     void clearAbandonedFiles().catch(() => {});
     return () => {
       transferRef.current?.reset();
-      // CRITICAL FIX: Only cleanup if files are NOT ready for download
+      if (filesReadyForDownloadRef.current) {
+        rtcRef.current?.close();
+        signalingRef.current?.disconnect();
+      }
       if (!filesReadyForDownloadRef.current) {
         if (signalingRef.current?.isConnected()) {
           signalingRef.current.send({ type: "session-cancel" });
@@ -189,46 +196,11 @@ export default function ReceivePage() {
 
     // Only reset if transfer was incomplete
     setError("Sender disconnected during transfer. Please try again.");
-    setResumeAvailable(true);
+    recoveryRef.current?.dispose();
+    setResumeAvailable(false);
   }, []);
 
-  // Manual resume handler
-  const handleResume = async () => {
-    if (!isMountedRef.current) return;
-    setResumeInProgress(true);
-    setError("");
-
-    try {
-      if (!signalingRef.current || !rtcRef.current || !transferRef.current) {
-        if (isMountedRef.current) {
-          setError("Cannot resume: connection not initialized.");
-          setResumeInProgress(false);
-        }
-        return;
-      }
-
-      await signalingRef.current.connect();
-      await rtcRef.current.initialize("receiver");
-
-      // transferRef.current.requestMissingChunks((msg) => {
-      //   const encoder = new TextEncoder();
-      //   rtcRef.current?.send(encoder.encode(JSON.stringify(msg)));
-      // });
-
-      if (isMountedRef.current) {
-        setResumeInProgress(false);
-        setResumeAvailable(false);
-      }
-    } catch (err) {
-      if (isMountedRef.current) {
-        setError(
-          "Resume failed: " +
-          (err instanceof Error ? err.message : "Unknown error")
-        );
-        setResumeInProgress(false);
-      }
-    }
-  };
+  const handleResume = () => recoveryRef.current?.retryNow();
 
   // CONSOLIDATED: Single join session function
   const handleJoinSession = async (joinCode?: string) => {
@@ -239,8 +211,13 @@ export default function ReceivePage() {
       return;
     }
 
+    recoveryRef.current?.dispose();
+    recoveryRef.current = null;
+    setResumeAvailable(false);
     transferRef.current?.reset();
     transferRef.current = null;
+    rtcRef.current?.close();
+    signalingRef.current?.disconnect();
     sharedSecretRef.current = null;
     // Reset state
     setStep("connecting");
@@ -294,12 +271,13 @@ export default function ReceivePage() {
             return;
           }
 
-          if (err.message === "Data channel error") {
+          if (recoveryRef.current) recoveryRef.current.retry();
+          else if (err.message === "Data channel error") {
             if (isMountedRef.current) {
               setError(
                 "Connection lost. You may be able to resume the transfer."
               );
-              setResumeAvailable(true);
+              setResumeAvailable(false);
             }
           } else {
             if (isMountedRef.current) setError(err.message);
@@ -322,6 +300,17 @@ export default function ReceivePage() {
         const transfer = new FileTransferReceiver();
         transfer.setDecryptionKey(sharedSecretRef.current);
         transferRef.current = transfer;
+        if (signaling.hasPairing()) {
+          recoveryRef.current = new Recovery(signaling, rtc, sharedSecretRef.current, {
+            role: "receiver",
+            checkpoint: () => transfer.checkpoint(),
+          }, message => {
+            if (!isMountedRef.current || transferCompleteRef.current) return;
+            setRecoveryStatus(message);
+            setResumeAvailable(!!message);
+            setError("");
+          });
+        }
 
         // ✅ NEW: Setup callback to send binary data (for acks)
         transfer.setSendData((data) => {
@@ -453,6 +442,8 @@ export default function ReceivePage() {
               // Use setTimeout to ensure state updates are processed
               setTimeout(() => {
                 if (isMountedRef.current) {
+                  setResumeAvailable(false);
+                  recoveryRef.current?.keepFinalReceipt();
                   setStep("complete");
                 }
               }, 100);
@@ -477,6 +468,7 @@ export default function ReceivePage() {
         // Transfer error
         transfer.onError = (err) => {
           if (transferCompleteRef.current) return;
+          recoveryRef.current?.dispose();
           if (isMountedRef.current) setError(err.message);
         };
         for (const frame of earlyFrames) void transfer.handleMessage(frame);
@@ -650,6 +642,9 @@ export default function ReceivePage() {
 
   // Reset for new transfer
   const reset = () => {
+    recoveryRef.current?.dispose();
+    recoveryRef.current = null;
+    setResumeAvailable(false);
     // CRITICAL FIX: Clean disconnect
     if (signalingRef.current?.isConnected()) {
       signalingRef.current.send({ type: "session-reset" });
@@ -749,15 +744,15 @@ export default function ReceivePage() {
                 <div className="w-10 h-10 bg-amber-100 rounded-full flex items-center justify-center">
                   <Wifi className="w-5 h-5 text-amber-600" />
                 </div>
-                <p className="font-bold text-amber-900">Transfer interrupted</p>
+                <p className="font-bold text-amber-900">{recoveryStatus}</p>
               </div>
-              <button
+              {!recoveryStatus.startsWith("Pairing expired") && <button
                 onClick={handleResume}
-                disabled={resumeInProgress}
                 className="w-full sm:w-auto bg-amber-500 text-white px-6 py-2.5 rounded-xl hover:bg-amber-600 disabled:bg-amber-100 disabled:text-amber-300 transition-all font-bold shadow-md"
               >
-                {resumeInProgress ? "Resuming..." : "Resume Transfer"}
-              </button>
+                Retry now
+              </button>}
+              <button className="text-sm font-semibold underline" onClick={reset}>Cancel transfer</button>
             </div>
           )}
 

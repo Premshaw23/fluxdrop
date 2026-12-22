@@ -1,6 +1,12 @@
 # Resuming an interrupted FluxDrop transfer
 
-Design proposal. The current client cannot recover a deleted pairing. Ship the protocol on both clients and the server before advertising resume.
+## Current implementation
+
+Deploy the server and both clients together. Recovery covers an established encrypted transfer in two open tabs on the same signaling server process. The server issues separate in-memory credentials, reserves both roles and gives disconnected peers 30 minutes to return. Redis tracks expiry. Server restarts and tab reloads do not retain the pairing.
+
+Recovery.ts rebuilds the channel using an encrypted offer and answer with an attempt number. The answer carries the checkpoint. The original file list and per-transfer encryption key remain in memory. The receiver drains pending writes and reports the first gap. Later verified chunks may be replayed and are deduplicated. An unfinished manifest restarts from page one. A completed file is skipped even if its receipt was lost.
+
+The sections below describe the target design. Durable restart, manifest digests, sparse range exchange, ICE restart before channel replacement and tiny-file batching remain future work.
 
 ## Recovery contract
 

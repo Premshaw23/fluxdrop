@@ -1,6 +1,8 @@
 // fluxdrop-web/app/send/page.tsx
 "use client";
 
+import { Recovery } from "@/lib/transfer/Recovery";
+
 import { FilePages, PAGE_SIZE } from "@/components/FilePages";
 import { readDrop, yieldToBrowser } from "@/lib/transfer/selection";
 import { ZIP_LIMIT } from "@/lib/transfer/IncomingFile";
@@ -70,7 +72,8 @@ export default function SendPage() {
 
   // Resume state
   const [resumeAvailable, setResumeAvailable] = useState(false);
-  const [resumeInProgress, setResumeInProgress] = useState(false);
+  const recoveryRef = useRef<Recovery | null>(null);
+  const [recoveryStatus, setRecoveryStatus] = useState("");
 
   // Connection quality/type indicator state
   const [connectionType, setConnectionType] = useState<string>("");
@@ -174,6 +177,7 @@ export default function SendPage() {
     return () => {
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
+      recoveryRef.current?.dispose();
 
       // CRITICAL FIX: Only cleanup if transfer not complete
       if (!filesSuccessfullySentRef.current && !transferCompleteRef.current) {
@@ -189,6 +193,10 @@ export default function SendPage() {
         signalingRef.current?.disconnect();
       }
 
+      if (transferCompleteRef.current) {
+        rtcRef.current?.close();
+        signalingRef.current?.disconnect();
+      }
       // Clear timeouts
       if (handshakeTimeoutRef.current) {
         clearTimeout(handshakeTimeoutRef.current);
@@ -218,56 +226,13 @@ export default function SendPage() {
     setError(
       "Receiver disconnected during transfer. Please try again or resend files."
     );
-    setResumeAvailable(true);
+    recoveryRef.current?.dispose();
+    setResumeAvailable(false);
   }, []);
 
-  // Manual resume handler
-  const handleResume = async () => {
-    if (!isMountedRef.current) return;
-    setResumeInProgress(true);
-    setError("");
+  const handleResume = () => recoveryRef.current?.retryNow();
 
-    try {
-      if (!signalingRef.current || !rtcRef.current || !transferRef.current) {
-        if (isMountedRef.current) {
-          setError("Cannot resume: connection not initialized.");
-          setResumeInProgress(false);
-        }
-        return;
-      }
-
-      await signalingRef.current.connect();
-      await rtcRef.current.initialize("sender");
-
-      if (transferRef.current) {
-        const unsent = transferRef.current
-          .getSentChunkBitmap()
-          .map((sent: boolean, idx: number) => (sent ? null : idx))
-          .filter((v: number | null): v is number => v !== null);
-        if (unsent.length > 0) {
-          await transferRef.current.handleResumeRequest(
-            transferRef.current.fileIndex,
-            unsent
-          );
-        }
-      }
-
-      if (isMountedRef.current) {
-        setResumeInProgress(false);
-        setResumeAvailable(false);
-      }
-    } catch (err) {
-      if (isMountedRef.current) {
-        setError(
-          "Resume failed: " +
-          (err instanceof Error ? err.message : "Unknown error")
-        );
-        setResumeInProgress(false);
-      }
-    }
-  };
-
-  const startTransfer = useCallback(async (selectedFiles: File[]) => {
+  const startTransfer = useCallback(async function run(selectedFiles: File[], point?: import("@/lib/transfer/FileTransfer").Checkpoint) {
     if (!selectedFiles.length) {
       setError(
         "No files selected. Please select at least one file or folder to send."
@@ -294,7 +259,28 @@ export default function SendPage() {
       return;
     }
 
-    setActiveStart(0);
+    if (!point && signalingRef.current?.hasPairing()) {
+      recoveryRef.current?.dispose();
+      recoveryRef.current = new Recovery(signalingRef.current, rtcRef.current, sharedSecretRef.current, {
+        role: "sender",
+        pause: () => transferRef.current?.cancel(),
+        resume: checkpoint => {
+          setProgressList(prev => {
+            const next = [...prev];
+            next.fill(100, 0, checkpoint.fileIndex);
+            if (checkpoint.fileIndex < next.length) next[checkpoint.fileIndex] = 0;
+            return next;
+          });
+          void run(selectedFiles, checkpoint).catch(error => setError(error.message));
+        },
+      }, message => {
+        if (!isMountedRef.current) return;
+        setRecoveryStatus(message);
+        setResumeAvailable(!!message);
+        setError("");
+      });
+    }
+    setActiveStart(Math.max(0, (point?.fileIndex ?? 0) - 2));
     if (isMountedRef.current) setStep("transferring");
 
     const transfer = new FileTransferSender(
@@ -360,6 +346,8 @@ export default function SendPage() {
       filesSuccessfullySentRef.current = true;
 
       setProgressList((prev) => prev.map(() => 100));
+      recoveryRef.current?.dispose();
+      setResumeAvailable(false);
       setStep("complete");
 
       // Clear keys after transfer
@@ -379,6 +367,11 @@ export default function SendPage() {
         return;
       }
 
+      if (recoveryRef.current && /channel closed|could not send|did not confirm/i.test(err.message)) {
+        recoveryRef.current.retry();
+        return;
+      }
+      recoveryRef.current?.dispose();
       setError(err.message);
       setErrorLog((prev) => [
         ...prev,
@@ -391,7 +384,8 @@ export default function SendPage() {
       sharedSecretRef.current = null;
     };
 
-    await transfer.startBatchTransfer(selectedFiles);
+    if (point) await transfer.resume(selectedFiles, point);
+    else await transfer.startBatchTransfer(selectedFiles);
   }, []);
 
   // CRITICAL FIX: Check and start transfer when conditions are met
@@ -618,15 +612,8 @@ export default function SendPage() {
             return;
           }
 
-          setError(err.message);
-          if (
-            err.message &&
-            (err.message.includes("data channel") ||
-              err.message.includes("Connection failed"))
-          ) {
-            setResumeAvailable(true);
-            setResumeInProgress(false);
-          }
+          if (recoveryRef.current) recoveryRef.current.retry();
+          else setError(err.message);
         },
       });
       rtcRef.current = rtc;
@@ -782,6 +769,9 @@ export default function SendPage() {
   };
 
   const reset = () => {
+    recoveryRef.current?.dispose();
+    recoveryRef.current = null;
+    setResumeAvailable(false);
     // CRITICAL FIX: Prevent duplicate resets
     if (isResettingRef.current) return;
     isResettingRef.current = true;
@@ -801,12 +791,9 @@ export default function SendPage() {
       }
     }
 
-    // Only close connections if transfer complete or not started
-    if (transferCompleteRef.current || !transferStartedRef.current) {
-      transferRef.current?.cancel();
-      rtcRef.current?.close();
-      signalingRef.current?.disconnect();
-    }
+    transferRef.current?.cancel();
+    rtcRef.current?.close();
+    signalingRef.current?.disconnect();
 
     // Reset all refs
     dataChannelReadyRef.current = false;
@@ -837,6 +824,14 @@ export default function SendPage() {
   };
 
   const handleRetry = () => {
+    recoveryRef.current?.dispose();
+    recoveryRef.current = null;
+    transferRef.current?.cancel();
+    rtcRef.current?.close();
+    signalingRef.current?.disconnect();
+    signalingRef.current = null;
+    sharedSecretRef.current = null;
+    setResumeAvailable(false);
     // CRITICAL FIX: Preserve file selection defensively
     if (filesRef.current.length === 0 && files.length === 0) {
       setError("No files to retry. Please select files first.");
@@ -923,14 +918,14 @@ export default function SendPage() {
           {/* Resume Banner */}
           {resumeAvailable && (
             <div className="mb-6 p-4 bg-amber-50 border border-amber-200 rounded-lg text-amber-800 flex flex-col sm:flex-row items-center justify-between gap-4 shadow-sm">
-              <div className="font-semibold text-sm">Connection interrupted</div>
-              <button
+              <div className="font-semibold text-sm">{recoveryStatus}</div>
+              {!recoveryStatus.startsWith("Pairing expired") && <button
                 onClick={handleResume}
-                disabled={resumeInProgress}
                 className="w-full sm:w-auto bg-amber-500 text-white px-4 py-2 rounded hover:bg-amber-600 font-semibold disabled:opacity-50 transition-colors shadow text-sm"
               >
-                {resumeInProgress ? "Resuming..." : "Resume Transfer"}
-              </button>
+                Retry now
+              </button>}
+              <button className="text-sm font-semibold underline" onClick={reset}>Cancel transfer</button>
             </div>
           )}
 
