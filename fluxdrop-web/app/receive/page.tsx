@@ -11,6 +11,7 @@ const QRScanner = dynamic(() => import("./QRScanner"), {
   ),
 });
 
+import { FilePages, PAGE_SIZE } from "@/components/FilePages";
 import { ZIP_LIMIT, clearAbandonedFiles } from "@/lib/transfer/IncomingFile";
 import JSZip from "jszip";
 import { ArrowLeft, Download, Check, Wifi, Monitor } from "lucide-react";
@@ -53,6 +54,7 @@ export default function ReceivePage() {
   const [progressList, setProgressList] = useState<number[]>([]);
   const [speedList, setSpeedList] = useState<number[]>([]);
   const [timeRemainingList, setTimeRemainingList] = useState<number[]>([]);
+  const [pageStart, setPageStart] = useState(0);
   const [receivedFiles, setReceivedFiles] = useState<(Blob | null)[]>([]);
   const [error, setError] = useState("");
   const [handshakeInProgress, setHandshakeInProgress] = useState(false);
@@ -333,6 +335,7 @@ export default function ReceivePage() {
 
           if (!files) return;
 
+          setPageStart(0);
           setBatchMetadata(files);
           batchMetadataRef.current = files; // ✅ Sync ref
           setMetadataList(files.map(() => null));
@@ -673,7 +676,8 @@ export default function ReceivePage() {
     filesReadyForDownloadRef.current = false;
   };
 
-  const canZip = receivedFiles.reduce((sum, file) => sum + (file?.size ?? 0), 0) <= ZIP_LIMIT;
+  const activeStart = Math.max(0, receivedFiles.filter(Boolean).length - 2);
+  const canZip = receivedFiles.length <= 1000 && receivedFiles.reduce((sum, file) => sum + (file?.size ?? 0), 0) <= ZIP_LIMIT;
 
   return (
     <div className="min-h-screen bg-slate-50">
@@ -854,7 +858,8 @@ export default function ReceivePage() {
               </div>
 
               <ul className="space-y-3">
-                {metadataList.map((meta, idx) => {
+                {metadataList.slice(activeStart, activeStart + PAGE_SIZE).map((meta, offset) => {
+                  const idx = activeStart + offset;
                   if (!meta) return null;
 
                   const isComplete = receivedFiles[idx] !== null;
@@ -889,7 +894,7 @@ export default function ReceivePage() {
                                 : "text-gray-500"
                               }`}
                           >
-                            {meta.name}
+                            {meta.relativePath || meta.name}
                           </span>
                         </div>
                         <span className="text-xs sm:text-sm text-gray-600 ml-2 shrink-0">
@@ -940,7 +945,7 @@ export default function ReceivePage() {
                           <button
                             onClick={() => handleDownload(idx)}
                             className="bg-green-600 hover:bg-green-700 text-white px-3 py-1.5 rounded text-xs font-semibold transition-colors flex items-center gap-1"
-                            aria-label={`Download ${meta.name}`}
+                            aria-label={`Download ${meta.relativePath || meta.name}`}
                           >
                             <Download className="w-3.5 h-3.5" />
                             <span className="hidden sm:inline">Download</span>
@@ -1019,11 +1024,13 @@ export default function ReceivePage() {
                     Received Files:
                   </p>
                 </div>
+                <FilePages count={receivedFiles.length} start={pageStart} change={setPageStart} />
                 <ul className="space-y-2 max-h-96 overflow-y-auto">
                   {(batchMetadata.length > 0
                     ? batchMetadata
                     : metadataList
-                  ).map((meta, idx) => {
+                  ).slice(pageStart, pageStart + PAGE_SIZE).map((meta, offset) => {
+                    const idx = pageStart + offset;
                     if (!meta) return null;
                     const file = receivedFiles[idx];
                     const isReceived = file !== null;
@@ -1047,7 +1054,7 @@ export default function ReceivePage() {
                               className={`font-semibold block truncate ${isReceived ? "text-gray-900" : "text-yellow-700"
                                 }`}
                             >
-                              {meta.name}
+                              {meta.relativePath || meta.name}
                             </span>
                             <span className="text-xs text-gray-600">
                               {formatBytes(meta.size)}
@@ -1058,7 +1065,7 @@ export default function ReceivePage() {
                           <button
                             onClick={() => handleDownload(idx)}
                             className="bg-blue-500 text-white px-3 py-2 rounded hover:bg-blue-600 flex items-center gap-1 transition-colors focus:outline-none focus:ring-2 focus:ring-blue-400 shrink-0"
-                            aria-label={`Download ${meta.name}`}
+                            aria-label={`Download ${meta.relativePath || meta.name}`}
                           >
                             <Download className="w-4 h-4" />
                             <span className="hidden sm:inline text-sm">

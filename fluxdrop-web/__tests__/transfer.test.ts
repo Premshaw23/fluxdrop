@@ -126,3 +126,25 @@ it("delivers small and empty files in the same batch", async () => {
     receiver.reset();
   }
 });
+
+it("keeps a large folder manifest within the RTC frame limit", async () => {
+  vi.stubGlobal("window", { crypto });
+  const receiver = new FileTransferReceiver();
+  const frames: number[] = [];
+  let count = 0;
+  const sender = new FileTransferSender(data => {
+    frames.push(data.byteLength);
+    void receiver.handleMessage(data instanceof ArrayBuffer ? data : data.buffer as ArrayBuffer);
+    return true;
+  }, () => 0);
+  receiver.onBatchMetadata = batch => {
+    count = batch.files.length;
+    sender.cancel();
+  };
+  const files = Array.from({ length: 5000 }, (_, i) => new File([], "folder/file-" + i));
+  await sender.startBatchTransfer(files);
+  expect(count).toBe(files.length);
+  expect(frames.length).toBeGreaterThan(1);
+  expect(Math.max(...frames)).toBeLessThan(65536);
+  receiver.reset();
+});

@@ -2,6 +2,7 @@ import { IncomingFile, MEMORY_LIMIT } from "./IncomingFile";
 import { encryptAESGCM, sha256, decryptAESGCM } from "../crypto/crypto";
 
 export interface BatchMetadata {
+  more?: boolean;
   files: FileMetadata[];
 }
 
@@ -405,18 +406,34 @@ export class FileTransferSender {
     this.files = files;
     this._fileIndex = 0;
 
-    const batchMetadata: BatchMetadata = {
-      files: files.map((f, idx) => ({
-        name: f.name,
-        size: f.size,
-        type: f.type,
-        chunks: Math.ceil(f.size / CHUNK_SIZE),
-        relativePath: (f as RelativePathFile).webkitRelativePath || f.name,
-        fileIndex: idx,
-      })),
-    };
-
-    this.sendMessage({ type: "batch-metadata", batchMetadata });
+    // Leave room for the JSON envelope below the RTC message limit.
+    const encoder = new TextEncoder();
+    let page: FileMetadata[] = [];
+    let bytes = 0;
+    for (const [fileIndex, file] of files.entries()) {
+      const entry = {
+        name: file.name, size: file.size, type: file.type, fileIndex,
+        chunks: Math.ceil(file.size / CHUNK_SIZE),
+        relativePath: file.webkitRelativePath || file.name,
+      };
+      const length = encoder.encode(JSON.stringify(entry)).length + 1;
+      if (length > CHUNK_SIZE) throw new Error("File path is too long to send.");
+      if (bytes + length > CHUNK_SIZE) {
+        this.sendMessage({ type: "batch-metadata", batchMetadata: { files: page, more: true } });
+        page = [];
+        bytes = 0;
+        do {
+          await new Promise(resolve => setTimeout(resolve, 5));
+          if (this.isCancelled) return;
+          if (this.getDataChannelState && this.getDataChannelState() !== "open") {
+            throw new Error("Transfer channel closed.");
+          }
+        } while (this.getBufferedAmount() > 1024 ** 2);
+      }
+      page.push(entry);
+      bytes += length;
+    }
+    this.sendMessage({ type: "batch-metadata", batchMetadata: { files: page } });
     await new Promise(resolve => setTimeout(resolve, 100));
     await this.startNextFile();
   }
@@ -792,10 +809,10 @@ export class FileTransferReceiver {
   }
 
   private handleBatchMetadata(batchMetadata: BatchMetadata) {
-    this.batchMetadata = batchMetadata.files.map((f, idx) => ({
-      ...f,
-      fileIndex: f.fileIndex ?? idx,
-    }));
+    for (const file of batchMetadata.files) {
+      this.batchMetadata.push({ ...file, fileIndex: file.fileIndex ?? this.batchMetadata.length });
+    }
+    if (batchMetadata.more) return;
     this.onBatchMetadata?.({ files: this.batchMetadata });
   }
 

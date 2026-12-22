@@ -1,6 +1,8 @@
 // fluxdrop-web/app/send/page.tsx
 "use client";
 
+import { FilePages, PAGE_SIZE } from "@/components/FilePages";
+import { readDrop, yieldToBrowser } from "@/lib/transfer/selection";
 import { ZIP_LIMIT } from "@/lib/transfer/IncomingFile";
 import { useState, useEffect, useRef, useCallback } from "react";
 import dynamic from "next/dynamic";
@@ -34,20 +36,6 @@ import {
 type Step = "select" | "waiting" | "connecting" | "connected" | "transferring" | "complete";
 type PairingMethod = "qr" | "nearby" | null;
 
-type RelativePathFile = File & {
-  webkitRelativePath?: string;
-};
-
-interface DropEntry {
-  isFile: boolean;
-  isDirectory: boolean;
-  name: string;
-  file(success: (file: File) => void): void;
-  createReader(): {
-    readEntries(success: (entries: DropEntry[]) => void): void;
-  };
-}
-
 export default function SendPage() {
   // User Identity
   const { name, ensureName } = useUserStore();
@@ -63,8 +51,11 @@ export default function SendPage() {
     stepRef.current = step;
   }, [step]);
 
+  const [pageStart, setPageStart] = useState(0);
+  const [scanning, setScanning] = useState<number | null>(null);
   const [files, setFiles] = useState<File[]>([]);
   const [sessionCode, setSessionCode] = useState("");
+  const [activeStart, setActiveStart] = useState(0);
   const [progressList, setProgressList] = useState<number[]>([]);
   const [speedList, setSpeedList] = useState<number[]>([]);
   const [timeRemainingList, setTimeRemainingList] = useState<number[]>([]);
@@ -303,6 +294,7 @@ export default function SendPage() {
       return;
     }
 
+    setActiveStart(0);
     if (isMountedRef.current) setStep("transferring");
 
     const transfer = new FileTransferSender(
@@ -338,7 +330,7 @@ export default function SendPage() {
     };
 
     transfer.onFileComplete = (fileIdx) => {
-      console.log(`[SendPage] File ${fileIdx} complete`);
+      setActiveStart(Math.max(0, fileIdx - 1));
       if (!isMountedRef.current) return;
 
       setProgressList((prev) => {
@@ -416,63 +408,58 @@ export default function SendPage() {
     }
   }, [startTransfer]);
 
-  const handleFiles = (selectedFiles: File[]) => {
-    if (selectedFiles.length === 0) return;
-
-    const sortedFiles = [...selectedFiles].sort((a, b) => {
-      const aPath = (a as RelativePathFile).webkitRelativePath || a.name;
-      const bPath = (b as RelativePathFile).webkitRelativePath || b.name;
-      return aPath.localeCompare(bPath);
-    });
-
-    if (
-      sendAsZip &&
-      sortedFiles.length > 0 &&
-      (sortedFiles.length > 1 || (sortedFiles[0] as RelativePathFile).webkitRelativePath)
-    ) {
-      const allFiles = [...filesRef.current, ...sortedFiles];
-      if (allFiles.reduce((sum, file) => sum + file.size, 0) > ZIP_LIMIT) {
-        setError("For selections over 128 MB, turn off ZIP and send the files directly.");
-        return;
+  const handleFiles = async (source: FileList | Promise<FileList | File[]>) => {
+    if (scanning !== null) return;
+    setScanning(0);
+    setError("");
+    try {
+      const incoming = source instanceof Promise ? await source : source;
+      if (!incoming.length) return;
+      const seen = new Set<string>();
+      let selected: File[] = [];
+      let total = 0;
+      let folder = false;
+      for (const list of [filesRef.current, incoming]) {
+        for (let i = 0; i < list.length; i++) {
+          if (list.length > 256 && i % 256 === 0) {
+            setScanning(selected.length);
+            await yieldToBrowser();
+          }
+          const file = list[i];
+          const path = file.webkitRelativePath || file.name;
+          const key = file.size + ":" + path;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          selected.push(file);
+          total += file.size;
+          folder ||= !!file.webkitRelativePath;
+        }
       }
-      import("jszip").then((JSZipModule) => {
-        const JSZip = JSZipModule.default;
+      if (sendAsZip && (selected.length > 1 || folder)) {
+        if (total > ZIP_LIMIT || selected.length > 1000) {
+          setError("Turn off ZIP for folders over 128 MB or 1,000 files, then select the folder again.");
+          return;
+        }
+        const { default: JSZip } = await import("jszip");
         const zip = new JSZip();
-        allFiles.forEach((f) => {
-          const relPath = (f as RelativePathFile).webkitRelativePath || f.name;
-          zip.file(relPath, f);
-        });
-        zip.generateAsync({ type: "blob" }).then((blob) => {
-          const zipFile = new File([blob], "fluxdrop-files.zip", {
-            type: "application/zip",
-          });
-          setFiles([zipFile]);
-          filesRef.current = [zipFile];
-          setProgressList([0]);
-          setSpeedList([0]);
-          setTimeRemainingList([0]);
-          setReadyToSend(true);
-        });
-      });
-      return;
+        for (const file of selected) zip.file(file.webkitRelativePath || file.name, file);
+        const blob = await zip.generateAsync({ type: "blob" });
+        selected = [new File([blob], "fluxdrop-files.zip", { type: "application/zip" })];
+      }
+      setPageStart(0);
+      setFiles(selected);
+      filesRef.current = selected;
+      setReadyToSend(true);
+    } catch {
+      setError("Could not read the selection. Check folder permissions and try again.");
+    } finally {
+      setScanning(null);
     }
-
-    const updatedFiles = [...filesRef.current, ...sortedFiles];
-    const uniqueFiles = updatedFiles.filter(
-      (file, index, self) =>
-        index ===
-        self.findIndex((f) => f.name === file.name && f.size === file.size)
-    );
-    setFiles(uniqueFiles);
-    filesRef.current = uniqueFiles;
-    setProgressList(new Array(uniqueFiles.length).fill(0));
-    setSpeedList(new Array(uniqueFiles.length).fill(0));
-    setTimeRemainingList(new Array(uniqueFiles.length).fill(0));
-    setReadyToSend(true);
   };
 
   const removeFile = (index: number) => {
     const updatedFiles = files.filter((_, idx) => idx !== index);
+    if (pageStart && updatedFiles.length <= pageStart) setPageStart(pageStart - PAGE_SIZE);
     setFiles(updatedFiles);
     filesRef.current = updatedFiles;
     setProgressList(new Array(updatedFiles.length).fill(0));
@@ -493,64 +480,16 @@ export default function SendPage() {
     if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
-  const handleFileSelect = (event: React.ChangeEvent<HTMLInputElement>) => {
-    const selectedFiles = event.target.files
-      ? Array.from(event.target.files)
-      : [];
-    handleFiles(selectedFiles);
+  const handleFileSelect = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const input = event.currentTarget;
+    if (input.files) await handleFiles(input.files);
+    input.value = "";
   };
 
   const handleDrop = (event: React.DragEvent<HTMLDivElement>) => {
     event.preventDefault();
     setIsDragActive(false);
-    let droppedFiles: File[] = [];
-
-    const traverseFileTree = (item: DropEntry, path ="") => {
-      return new Promise<File[]>((resolve) => {
-        if (item.isFile) {
-          item.file((file: File) => {
-            file = new File([file], path + file.name, { type: file.type });
-            resolve([file]);
-          });
-        } else if (item.isDirectory) {
-          const dirReader = item.createReader();
-          dirReader.readEntries(async (entries: DropEntry[]) => {
-            const files = await Promise.all(
-              entries.map((entry) =>
-                traverseFileTree(entry, path + item.name + "/")
-              )
-            );
-            resolve(files.flat());
-          });
-        } else {
-          resolve([]);
-        }
-      });
-    };
-
-    if (event.dataTransfer.items) {
-      const items = Array.from(event.dataTransfer.items);
-      Promise.all(
-        items.map(async (item) => {
-          const entry = (
-            item as DataTransferItem & { webkitGetAsEntry?: () => DropEntry | null }
-          ).webkitGetAsEntry?.() as unknown as DropEntry | null;
-          if (entry) {
-            return await traverseFileTree(entry);
-          } else if (item.kind === "file") {
-            const file = item.getAsFile();
-            return file ? [file] : [];
-          }
-          return [];
-        })
-      ).then((results) => {
-        droppedFiles = results.flat();
-        handleFiles(droppedFiles);
-      });
-    } else {
-      droppedFiles = Array.from(event.dataTransfer.files);
-      handleFiles(droppedFiles);
-    }
+    if (scanning === null) void handleFiles(readDrop(event.dataTransfer, setScanning));
   };
 
   const handleDragOver = (event: React.DragEvent<HTMLDivElement>) => {
@@ -970,9 +909,7 @@ export default function SendPage() {
           {error && (
             <div className="mb-6 p-4 bg-red-50 border border-red-200 rounded-lg text-red-700 shadow animate-shake flex flex-col sm:flex-row items-center justify-between gap-4">
               <div className="font-bold text-sm flex-1">{error}</div>
-              {filesRef.current.length > 0 &&
-                files.length > 0 &&
-                !transferCompleteRef.current && (
+              {files.length > 0 && step !== "select" && step !== "complete" && (
                   <button
                     onClick={handleRetry}
                     className="w-full sm:w-auto bg-red-600 text-white py-2 px-4 rounded-lg hover:bg-red-700 transition-colors font-semibold shadow text-sm whitespace-nowrap"
@@ -1033,7 +970,7 @@ export default function SendPage() {
                       Pack as ZIP Archive
                     </label>
                     <span className="text-xs text-gray-500">
-                      Preserves folders in one download. For files over 128 MB, use direct transfer.
+                      Preserves folders in one download. Use direct transfer above 128 MB or 1,000 files.
                     </span>
                   </div>
                 </div>
@@ -1044,6 +981,7 @@ export default function SendPage() {
                 <label className="block flex-1 cursor-pointer group">
                   <input
                     ref={fileInputRef}
+                    disabled={scanning !== null}
                     type="file"
                     multiple
                     onChange={handleFileSelect}
@@ -1057,6 +995,7 @@ export default function SendPage() {
 
                 <label className="block flex-1 cursor-pointer group">
                   <input
+                    disabled={scanning !== null}
                     type="file"
                     multiple
                     onChange={handleFileSelect}
@@ -1080,7 +1019,7 @@ export default function SendPage() {
                 signaling={discoveryClient}
                 deviceName={name || "Sender"}
                 role="sender"
-                onPair={handlePairDevice}
+                onPair={device => { if (scanning === null) handlePairDevice(device); }}
               />
 
               {/* Drag & Drop Zone */}
@@ -1105,8 +1044,13 @@ export default function SendPage() {
               </div>
 
               {/* Selected Files Grid */}
-              {files.length > 0 && (
-                <div className="mt-8 animate-slide-up">
+              {scanning !== null && (
+                <p role="status" className="mt-5 text-center text-sm text-slate-600">
+                  Preparing selection… {scanning.toLocaleString()} files
+                </p>
+              )}
+              {scanning === null && files.length > 0 && (
+                <div className="mt-8">
                   <div className="flex justify-between items-end mb-4 px-1">
                     <h3 className="text-lg font-bold text-gray-800">
                       Selected <span className="text-blue-600">{files.length}</span>
@@ -1118,9 +1062,11 @@ export default function SendPage() {
                       Clear All
                     </button>
                   </div>
+                  <FilePages count={files.length} start={pageStart} change={setPageStart} />
                   <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-                    {files.map((f, idx) => {
-                      const isImage = f.type.startsWith("image/");
+                    {files.slice(pageStart, pageStart + PAGE_SIZE).map((f, offset) => {
+                      const idx = pageStart + offset;
+                      const previewImage = files.length <= PAGE_SIZE && !f.webkitRelativePath && f.size <= 8 * 1024 ** 2 && f.type.startsWith("image/");
                       const isVideo = f.type.startsWith("video/");
                       const isAudio = f.type.startsWith("audio/");
 
@@ -1137,14 +1083,15 @@ export default function SendPage() {
                             ×
                           </button>
 
-                          {/* Image Preview */}
+                          {/* Large selections stay metadata-only until transfer. */}
                           <div className="aspect-square w-full rounded-lg bg-gray-50 flex items-center justify-center mb-3 overflow-hidden">
-                            {isImage ? (
+                            {previewImage ? (
                               <img
                                 src={URL.createObjectURL(f)}
-                                alt={f.name}
+                                alt={f.webkitRelativePath || f.name}
                                 className="w-full h-full object-cover"
                                 loading="lazy"
+                                decoding="async"
                                 onLoad={(e) =>
                                   URL.revokeObjectURL(
                                     (e.target as HTMLImageElement).src
@@ -1159,7 +1106,7 @@ export default function SendPage() {
                           </div>
 
                           <span className="font-semibold text-slate-900 break-all text-center text-xs mb-0.5 line-clamp-2 w-full">
-                            {f.name}
+                            {f.webkitRelativePath || f.name}
                           </span>
                           <span className="text-[10px] text-blue-400 font-medium">
                             {formatBytes(f.size)}
@@ -1365,13 +1312,14 @@ export default function SendPage() {
               </div>
 
               <div className="space-y-4">
-                {files.map((f, idx) => {
+                {files.slice(activeStart, activeStart + PAGE_SIZE).map((f, offset) => {
+                  const idx = activeStart + offset;
                   const progress = progressList[idx] || 0;
                   const isComplete = progress === 100;
 
                   return (
                     <div
-                      key={f.name + f.size}
+                      key={idx}
                       className="bg-blue-50/50 rounded-xl p-4 border border-blue-100"
                     >
                       <div className="flex justify-between items-center mb-3">
@@ -1380,7 +1328,7 @@ export default function SendPage() {
                             {isComplete ? <Check className="w-5 h-5" /> : <Upload className="w-5 h-5" />}
                           </div>
                           <div className="min-w-0">
-                            <div className="font-bold text-slate-900 text-sm truncate">{f.name}</div>
+                            <div className="font-bold text-slate-900 text-sm truncate">{f.webkitRelativePath || f.name}</div>
                             <div className="text-xs text-blue-500">{formatBytes(f.size)}</div>
                           </div>
                         </div>
@@ -1440,7 +1388,7 @@ export default function SendPage() {
             </div>
             <button
               onClick={handleSend}
-              disabled={!readyToSend}
+              disabled={!readyToSend || scanning !== null}
               className="bg-blue-600 text-white px-8 py-3 rounded-xl font-bold hover:bg-blue-700 transition-colors disabled:bg-blue-100 disabled:text-blue-300 disabled:cursor-not-allowed shadow-sm hover:shadow-blue-200 flex items-center gap-2 whitespace-nowrap active:scale-95 transform"
             >
               Send Now
