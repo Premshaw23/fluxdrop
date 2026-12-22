@@ -1,8 +1,6 @@
 import type { Metadata, Viewport } from "next";
-import { Inter } from "next/font/google";
 import "./globals.css";
 
-const inter = Inter({ subsets: ["latin"] });
 
 export const metadata: Metadata = {
   metadataBase: new URL("https://www.fluxdrop.app"),
@@ -150,7 +148,7 @@ export default function RootLayout({
         <link rel="apple-touch-icon" href="/icons/logo-192x192.png" />
       </head>
 
-      <body className={inter.className}>{children}</body>
+      <body>{children}</body>
     </html>
   );
 }
