@@ -2,10 +2,11 @@
 import { WebSocketServer, WebSocket } from 'ws';
 import { createServer } from 'http';
 import dotenv from 'dotenv';
+import { fileURLToPath } from 'url';
 import { SessionManager } from './session.js';
 import { DiscoveryService } from './discovery.js';
 import { validateMessage } from "./types/message.js";
-dotenv.config();
+dotenv.config({ path: fileURLToPath(new URL('../.env', import.meta.url)) });
 const PORT = parseInt(process.env.PORT || '3001');
 const ALLOWED_ORIGINS = process.env.ALLOWED_ORIGINS?.split(',') || ['http://localhost:3000'];
 // Create HTTP server for health checks

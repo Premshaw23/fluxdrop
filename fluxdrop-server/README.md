@@ -18,10 +18,9 @@ The backbone of FluxDrop's peer discovery and session management.
 ## 📦 Setup & Run
 
 ### 1. Environment Variables
-Create a `.env` file:
-```env
-PORT=8080
-REDIS_URL=your_redis_url
+Copy the dummy example and update values for your deployment:
+```bash
+cp .env.example .env
 ```
 
 ### 2. Install Dependencies

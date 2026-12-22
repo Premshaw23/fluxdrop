@@ -66,7 +66,7 @@ FluxDrop is a browser-based, peer-to-peer file transfer system. No accounts, no 
 1. Go to [Vercel](https://vercel.com/) and sign in with GitHub.
 2. Click "New Project" and import your fluxdrop repo.
 3. Set the project root to `fluxdrop-web`.
-4. Add environment variables from `.env.local` (TURN credentials, signaling URL).
+4. Copy `.env.example` to `.env.local` and add environment variables (TURN credentials, signaling URL).
 5. Deploy! Vercel provides automatic HTTPS and global CDN.
 
 ### Backend (Railway)
