@@ -15,7 +15,7 @@ const QRScanner = dynamic(() => import("./QRScanner"), {
 
 import { FilePages, PAGE_SIZE } from "@/components/FilePages";
 import { ZIP_LIMIT, clearAbandonedFiles } from "@/lib/transfer/IncomingFile";
-import JSZip from "jszip";
+
 import { ArrowLeft, Download, Check, Wifi, Monitor } from "lucide-react";
 import Link from "next/link";
 import NearbyDevices from "@/components/NearbyDevices";
@@ -604,40 +604,61 @@ export default function ReceivePage() {
     setTimeout(() => URL.revokeObjectURL(url), 60_000);
   };
 
-  // Download completed files as ZIP
+  const exportRef = useRef<AbortController | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [exportStatus, setExportStatus] = useState("");
+  useEffect(() => () => exportRef.current?.abort(), []);
+
   const handleDownloadCompleted = async () => {
-    const completedFiles = receivedFiles
-      .map((file, idx) => ({ file, idx }))
-      .filter(({ file }) => file !== null);
+    if (exportRef.current) return;
+    const count = receivedFiles.filter(Boolean).length;
+    if (!count) return;
+    if (count === 1) return handleDownload(receivedFiles.findIndex(Boolean));
 
-    if (completedFiles.length === 0) return;
-
-    if (completedFiles.length === 1) {
-      handleDownload(completedFiles[0].idx);
-      return;
-    }
-
-    if (completedFiles.reduce((sum, { file }) => sum + (file?.size ?? 0), 0) > ZIP_LIMIT) {
-      setError("Download large files individually. ZIP downloads are limited to 128 MB.");
-      return;
-    }
-    const zip = new JSZip();
-    completedFiles.forEach(({ file, idx }) => {
-      const meta = metadataList[idx] || batchMetadata[idx];
-      if (file && meta) {
-        zip.file(meta.name, file);
+    const controller = new AbortController();
+    exportRef.current = controller;
+    setExporting(true);
+    setExportStatus("Preparing ZIP…");
+    const filename = "fluxdrop-files.zip";
+    try {
+      const browser = window as Window & {
+        showSaveFilePicker?: (options: { suggestedName: string }) => Promise<FileSystemFileHandle>;
+      };
+      // Open the picker before any asynchronous work consumes the user gesture.
+      const handle = browser.showSaveFilePicker
+        ? await browser.showSaveFilePicker({ suggestedName: filename })
+        : undefined;
+      if (!handle && !canZip) {
+        setExportStatus("Large ZIPs need a browser with direct disk saving. Keep this tab open to download individual files.");
+        return;
       }
-    });
-
-    const content = await zip.generateAsync({ type: "blob" });
-    const url = URL.createObjectURL(content);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "fluxdrop-files.zip";
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      const { archiveStream } = await import("@/lib/transfer/archive");
+      controller.signal.throwIfAborted();
+      const stream = archiveStream(receivedFiles, batchMetadata.length ? batchMetadata : metadataList,
+        n => setExportStatus(n === count ? "Finishing ZIP…" :
+          `Packing ${n.toLocaleString()} of ${count.toLocaleString()} files…`), controller.signal);
+      if (handle) {
+        await stream.pipeTo(await handle.createWritable(), { signal: controller.signal });
+        setExportStatus(`Saved ${count.toLocaleString()} files to ${handle.name}.`);
+      } else {
+        const blob = await new Response(stream).blob();
+        controller.signal.throwIfAborted();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 60_000);
+        setExportStatus("ZIP download started.");
+      }
+    } catch (error) {
+      setExportStatus(controller.signal.aborted || (error instanceof Error && error.name === "AbortError")
+        ? "ZIP canceled. Your files are still available."
+        : "ZIP could not be saved. Check available space and permissions, then retry.");
+    } finally {
+      exportRef.current = null;
+      setExporting(false);
+    }
   };
 
   // Reset for new transfer
@@ -655,6 +676,7 @@ export default function ReceivePage() {
     signalingRef.current?.disconnect();
 
     transferRef.current?.reset();
+    setExportStatus("");
     // Reset all state
     setStep("enter-code");
     setBatchMetadata([]);
@@ -981,13 +1003,14 @@ export default function ReceivePage() {
                 <div className="mt-8">
                   <button
                     onClick={handleDownloadCompleted}
+                    disabled={exporting}
                     className="w-full bg-blue-600 text-white py-4 rounded-2xl hover:bg-blue-700 font-bold transition-all shadow-sm shadow-blue-200 flex items-center justify-center gap-2 active:scale-[0.98] transform"
                   >
                     <Download className="w-5 h-5" />
                     Download {receivedFiles.filter(Boolean).length} Completed {receivedFiles.filter(Boolean).length !== 1 ? "Files" : "File"}
                   </button>
                   <p className="text-[10px] text-center text-blue-400 mt-3 font-bold uppercase tracking-widest">
-                    Live download available during transfer
+                    {exportStatus || "Live download available during transfer"}
                   </p>
                 </div>
               )}
@@ -1012,6 +1035,23 @@ export default function ReceivePage() {
                   ready to download
                 </p>
               </div>
+
+              {receivedFiles.length > 1 && (
+                <div className="mb-6 text-center">
+                  <button
+                    onClick={handleDownloadCompleted}
+                    disabled={exporting}
+                    className="flex w-full items-center justify-center gap-2 rounded-xl bg-blue-700 px-4 py-4 font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
+                  >
+                    <Download className="size-5" aria-hidden />
+                    {exporting ? "Saving ZIP…" : "Download All as ZIP"}
+                  </button>
+                  <p role="status" className="mt-2 text-sm text-slate-600">
+                    {exportStatus || "Includes every page and preserves folders. Keep this tab open until saving finishes."}
+                  </p>
+                  {exporting && <button className="mt-2 text-sm underline" onClick={() => exportRef.current?.abort()}>Cancel ZIP</button>}
+                </div>
+              )}
 
               <div className="bg-green-50 rounded-lg p-3 sm:p-4 mb-6 border border-green-100">
                 <div className="mb-3 pb-3 border-b border-green-200">
@@ -1106,23 +1146,8 @@ export default function ReceivePage() {
                 )}
 
               <div className="space-y-4">
-                {canZip && receivedFiles.filter(Boolean).length > 1 && (
-                  <button
-                    onClick={handleDownloadCompleted}
-                    disabled={
-                      receivedFiles.filter(Boolean).length <
-                      (batchMetadata.length || metadataList.length)
-                    }
-                    className="w-full bg-blue-600 text-white py-4 rounded-xl hover:bg-blue-700 disabled:bg-blue-100 disabled:text-blue-300 disabled:cursor-not-allowed font-bold transition-all shadow-sm flex items-center justify-center gap-2 active:scale-[0.98] transform"
-                  >
-                    <Download className="w-5 h-5" />
-                    {receivedFiles.filter(Boolean).length <
-                      (batchMetadata.length || metadataList.length)
-                      ? "Waiting for all files..."
-                      : "Download All as ZIP"}
-                  </button>
-                )}
                 <button
+                  disabled={exporting}
                   onClick={reset}
                   className="w-full bg-white border-2 border-blue-100 py-4 rounded-xl hover:bg-blue-50 hover:border-blue-200 font-bold text-blue-700 transition-all active:scale-[0.98] transform"
                 >
