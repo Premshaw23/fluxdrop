@@ -32,6 +32,10 @@ export interface TransferProgress {
   fileIndex?: number;
 }
 
+type RelativePathFile = File & {
+  webkitRelativePath?: string;
+};
+
 interface ChunkMessage {
   type:
     | "batch-metadata"
@@ -125,6 +129,10 @@ export class FileTransferSender {
 
   public get fileIndex() {
     return this._fileIndex;
+  }
+
+  public getSentChunkBitmap() {
+    return [...this.sentChunkBitmap];
   }
 
   public setSessionId(id: string) {
@@ -422,7 +430,7 @@ export class FileTransferSender {
         size: f.size,
         type: f.type,
         chunks: Math.ceil(f.size / CHUNK_SIZE),
-        relativePath: (f as any).webkitRelativePath || f.name,
+        relativePath: (f as RelativePathFile).webkitRelativePath || f.name,
         fileIndex: idx,
       })),
     };
@@ -433,8 +441,9 @@ export class FileTransferSender {
   }
 
   private async startNextFile() {
-    if (typeof (window as any).currentConnectionType === "string") {
-      this.connectionType = (window as any).currentConnectionType;
+    const windowWithConnection = window as Window & { currentConnectionType?: string };
+    if (typeof windowWithConnection.currentConnectionType === "string") {
+      this.connectionType = windowWithConnection.currentConnectionType;
     }
 
     if (this._fileIndex >= this.files.length) {
@@ -457,7 +466,7 @@ export class FileTransferSender {
           size: this.file.size,
           type: this.file.type,
           chunks: this.chunks.length,
-          relativePath: (this.file as any).webkitRelativePath || this.file.name,
+          relativePath: (this.file as RelativePathFile).webkitRelativePath || this.file.name,
           fileIndex: prevFileIndex,
         },
         chunkSize: CHUNK_SIZE
@@ -510,7 +519,7 @@ export class FileTransferSender {
       size: file.size,
       type: file.type,
       chunks: this.chunks.length,
-      relativePath: (file as any).webkitRelativePath || file.name,
+      relativePath: (file as RelativePathFile).webkitRelativePath || file.name,
       fileIndex: this._fileIndex,
     };
 
@@ -700,7 +709,7 @@ export class FileTransferSender {
     }
 
     const encoder = new TextEncoder();
-    const headerObj: any = {
+    const headerObj: Record<string, unknown> = {
       type: message.type,
       metadata: message.metadata,
       chunkIndex: message.chunkIndex,
@@ -834,7 +843,7 @@ export class FileTransferReceiver {
   private sendControlMessage(message: ChunkMessage) {
     if (!this.sendDataCallback) return;
     const encoder = new TextEncoder();
-    const headerObj: any = { type: message.type };
+    const headerObj: Record<string, unknown> = { type: message.type };
     if (message.chunkIndex !== undefined) headerObj.chunkIndex = message.chunkIndex;
     if (message.chunkIndices !== undefined) headerObj.chunkIndices = message.chunkIndices;
     if (message.missingChunks) headerObj.missingChunks = message.missingChunks;

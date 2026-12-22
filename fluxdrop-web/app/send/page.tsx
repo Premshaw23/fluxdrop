@@ -9,8 +9,7 @@ const QRCode = dynamic(
   { ssr: false }
 );
 
-import { useRouter } from "next/navigation";
-import { ArrowLeft, Upload, Copy, Check, Wifi, User, Link as LinkIcon, Smartphone, Link2 } from "lucide-react";
+import { ArrowLeft, Upload, Copy, Check, Wifi, User, Link as LinkIcon, Smartphone } from "lucide-react";
 import Link from "next/link";
 import NearbyDevices from "@/components/NearbyDevices";
 import { SignalingClient } from "@/lib/signaling/SignalingClient";
@@ -23,6 +22,7 @@ import {
 } from "@/lib/transfer/FileTransfer";
 import UserIdentityDisplay from "@/components/UserIdentityDisplay";
 import { useUserStore } from "@/lib/store";
+import { DiscoveredDevice } from "@/hooks/useDiscovery";
 import {
   generateECDHKeyPair,
   exportPublicKey,
@@ -33,9 +33,21 @@ import {
 type Step = "select" | "waiting" | "connecting" | "connected" | "transferring" | "complete";
 type PairingMethod = "qr" | "nearby" | null;
 
-export default function SendPage() {
-  const router = useRouter();
+type RelativePathFile = File & {
+  webkitRelativePath?: string;
+};
 
+interface DropEntry {
+  isFile: boolean;
+  isDirectory: boolean;
+  name: string;
+  file(success: (file: File) => void): void;
+  createReader(): {
+    readEntries(success: (entries: DropEntry[]) => void): void;
+  };
+}
+
+export default function SendPage() {
   // User Identity
   const { name, ensureName } = useUserStore();
 
@@ -119,7 +131,7 @@ export default function SendPage() {
   const [discoveryClient, setDiscoveryClient] = useState<SignalingClient | null>(
     null
   );
-  const pendingInviteRef = useRef<any>(null);
+  const pendingInviteRef = useRef<DiscoveredDevice | null>(null);
 
   // Initialize discovery
   useEffect(() => {
@@ -240,16 +252,16 @@ export default function SendPage() {
       await signalingRef.current.connect();
       await rtcRef.current.initialize("sender");
 
-      if (
-        typeof (transferRef.current as any).handleResumeRequest === "function"
-      ) {
-        const unsent = (transferRef.current as any).sentChunkBitmap
-          ? (transferRef.current as any).sentChunkBitmap
-            .map((sent: boolean, idx: number) => (sent ? null : idx))
-            .filter((v: number | null) => v !== null)
-          : [];
+      if (transferRef.current) {
+        const unsent = transferRef.current
+          .getSentChunkBitmap()
+          .map((sent: boolean, idx: number) => (sent ? null : idx))
+          .filter((v: number | null): v is number => v !== null);
         if (unsent.length > 0) {
-          await (transferRef.current as any).handleResumeRequest(unsent);
+          await transferRef.current.handleResumeRequest(
+            transferRef.current.fileIndex,
+            unsent
+          );
         }
       }
 
@@ -438,22 +450,22 @@ export default function SendPage() {
     if (selectedFiles.length === 0) return;
 
     const sortedFiles = [...selectedFiles].sort((a, b) => {
-      const aPath = (a as any).webkitRelativePath || a.name;
-      const bPath = (b as any).webkitRelativePath || b.name;
+      const aPath = (a as RelativePathFile).webkitRelativePath || a.name;
+      const bPath = (b as RelativePathFile).webkitRelativePath || b.name;
       return aPath.localeCompare(bPath);
     });
 
     if (
       sendAsZip &&
       sortedFiles.length > 0 &&
-      (sortedFiles.length > 1 || (sortedFiles[0] as any).webkitRelativePath)
+      (sortedFiles.length > 1 || (sortedFiles[0] as RelativePathFile).webkitRelativePath)
     ) {
       import("jszip").then((JSZipModule) => {
         const JSZip = JSZipModule.default;
         const zip = new JSZip();
         const allFiles = [...filesRef.current, ...sortedFiles];
         allFiles.forEach((f) => {
-          const relPath = (f as any).webkitRelativePath || f.name;
+          const relPath = (f as RelativePathFile).webkitRelativePath || f.name;
           zip.file(relPath, f);
         });
         zip.generateAsync({ type: "blob" }).then((blob) => {
@@ -519,7 +531,7 @@ export default function SendPage() {
     setIsDragActive(false);
     let droppedFiles: File[] = [];
 
-    const traverseFileTree = (item: any, path = "") => {
+    const traverseFileTree = (item: DropEntry, path ="") => {
       return new Promise<File[]>((resolve) => {
         if (item.isFile) {
           item.file((file: File) => {
@@ -528,7 +540,7 @@ export default function SendPage() {
           });
         } else if (item.isDirectory) {
           const dirReader = item.createReader();
-          dirReader.readEntries(async (entries: any[]) => {
+          dirReader.readEntries(async (entries: DropEntry[]) => {
             const files = await Promise.all(
               entries.map((entry) =>
                 traverseFileTree(entry, path + item.name + "/")
@@ -546,7 +558,9 @@ export default function SendPage() {
       const items = Array.from(event.dataTransfer.items);
       Promise.all(
         items.map(async (item) => {
-          const entry = (item as any).webkitGetAsEntry?.();
+          const entry = (
+            item as DataTransferItem & { webkitGetAsEntry?: () => DropEntry | null }
+          ).webkitGetAsEntry?.() as unknown as DropEntry | null;
           if (entry) {
             return await traverseFileTree(entry);
           } else if (item.kind === "file") {
@@ -598,7 +612,7 @@ export default function SendPage() {
   };
 
   const handlePairDevice = useCallback(
-    (device: any) => {
+    (device: DiscoveredDevice) => {
       if (files.length === 0 && filesRef.current.length === 0) {
         setError("Please select files first.");
         return;
@@ -707,6 +721,7 @@ export default function SendPage() {
       await rtc.initialize("sender");
 
       signaling.on("session-created", (message) => {
+        if (typeof message.code !== "string") return;
         if (isMountedRef.current) {
           setSessionCode(message.code);
 
@@ -763,6 +778,7 @@ export default function SendPage() {
 
       signaling.on("public-key", async (message) => {
         if (!isMountedRef.current) return;
+        if (typeof message.publicKey !== "string") return;
 
         console.log("[SendPage] Received peer public key");
         const raw = Uint8Array.from(atob(message.publicKey), (c) =>
@@ -789,10 +805,12 @@ export default function SendPage() {
       });
 
       signaling.on("answer", async (message) => {
+        if (typeof message.sdp !== "string") return;
         await rtc.setRemoteDescription({ type: "answer", sdp: message.sdp });
       });
 
       signaling.on("ice-candidate", async (message) => {
+        if (!message.candidate) return;
         await rtc.addIceCandidate(message.candidate);
       });
 
@@ -805,7 +823,11 @@ export default function SendPage() {
           return;
         }
 
-        setError(message.error);
+        setError(
+          typeof message.error === "string"
+            ? message.error
+            : "An unknown signaling error occurred."
+        );
       });
 
       // CRITICAL FIX: Better disconnect handlers
@@ -931,7 +953,7 @@ export default function SendPage() {
 
   // FULL INTEGRATION - Replace your entire return statement with this:
   return (
-    <div className="min-h-screen bg-linear-to-br from-white via-blue-50 to-purple-50">
+    <div className="min-h-screen bg-slate-50">
       <style jsx>{`
          @keyframes pulse-ring {
            0% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(147, 51, 234, 0.7); }
@@ -944,11 +966,11 @@ export default function SendPage() {
       `}</style>
 
       {/* Header */}
-      <header className="border-b bg-white/60 backdrop-blur-md shadow-sm sticky top-0 z-20">
+      <header className="border-b border-slate-200 bg-white sticky top-0 z-20">
         <div className="container mx-auto px-4 py-4 flex items-center justify-between">
           <Link
             href="/"
-            className="inline-flex items-center gap-2 text-purple-900 hover:text-purple-700 font-semibold transition-colors"
+            className="inline-flex items-center gap-2 text-slate-900 hover:text-blue-700 font-semibold transition-colors"
           >
             <ArrowLeft className="w-5 h-5" />
             <span>Back</span>
@@ -1003,18 +1025,18 @@ export default function SendPage() {
 
           {/* SELECT STEP */}
           {step === "select" && (
-            <div className="bg-white/80 backdrop-blur-xl rounded-vxl sm:rounded-3xl shadow-2xl p-6 sm:p-10 border border-white/50 animate-fade-in">
+            <div className="bg-white rounded-2xl shadow-sm p-6 sm:p-10 border border-slate-200 animate-fade-in">
               <div className="text-center mb-8">
-                <div className="w-20 h-20 bg-linear-to-tr from-blue-400 to-purple-500 rounded-full flex items-center justify-center mx-auto mb-4 shadow-lg shadow-purple-500/20 animate-pop-in">
-                  <Upload className="w-10 h-10 text-white" />
+                <div className="w-14 h-14 bg-blue-700 rounded-2xl flex items-center justify-center mx-auto mb-4 shadow-sm shadow-blue-500/20">
+                  <Upload className="w-7 h-7 text-white" />
                 </div>
                 <div className="sm:hidden mb-6 flex justify-center">
                   <UserIdentityDisplay />
                 </div>
-                <h2 className="text-3xl font-black text-purple-900 mb-2 tracking-tight">
+                <h2 className="text-3xl font-semibold text-slate-900 mb-2 tracking-tight">
                   Send Files
                 </h2>
-                <p className="text-purple-600/70 text-base max-w-md mx-auto">
+                <p className="text-blue-600/70 text-base max-w-md mx-auto">
                   Select files or folders to share secure & fast with devices nearby.
                 </p>
               </div>
@@ -1027,7 +1049,7 @@ export default function SendPage() {
                     type="checkbox"
                     checked={sendAsZip}
                     onChange={(e) => setSendAsZip(e.target.checked)}
-                    className="w-5 h-5 accent-purple-600 rounded cursor-pointer"
+                    className="w-5 h-5 accent-blue-600 rounded cursor-pointer"
                   />
                   <div className="flex flex-col">
                     <label
@@ -1053,7 +1075,7 @@ export default function SendPage() {
                     onChange={handleFileSelect}
                     className="hidden"
                   />
-                  <div className="w-full bg-purple-600 text-white py-4 px-6 rounded-xl hover:bg-purple-700 transition-all font-bold shadow-lg shadow-purple-200 group-hover:scale-[1.02] flex items-center justify-center gap-2">
+                  <div className="w-full bg-blue-600 text-white py-4 px-6 rounded-xl hover:bg-blue-700 transition-all font-bold shadow-sm shadow-blue-200 group-hover:scale-[1.02] flex items-center justify-center gap-2">
                     <Upload className="w-5 h-5" />
                     {files.length > 0 ? "Add Files" : "Select Files"}
                   </div>
@@ -1072,7 +1094,7 @@ export default function SendPage() {
                       }
                     }}
                   />
-                  <div className="w-full bg-white text-purple-900 border-2 border-purple-100 py-4 px-6 rounded-xl hover:border-purple-200 hover:bg-purple-50 transition-all font-bold group-hover:scale-[1.02] flex items-center justify-center gap-2">
+                  <div className="w-full bg-white text-slate-900 border-2 border-blue-100 py-4 px-6 rounded-xl hover:border-blue-200 hover:bg-blue-50 transition-all font-bold group-hover:scale-[1.02] flex items-center justify-center gap-2">
                     <span className="text-2xl leading-none">📁</span>
                     {files.length > 0 ? "Add Folder" : "Select Folder"}
                   </div>
@@ -1090,22 +1112,22 @@ export default function SendPage() {
               {/* Drag & Drop Zone */}
               <div
                 className={`border-3 border-dashed rounded-2xl p-8 sm:p-12 text-center cursor-pointer transition-all duration-300 ${isDragActive
-                  ? "border-purple-500 bg-purple-50 scale-[1.01] shadow-xl"
-                  : "border-purple-100 hover:border-purple-300 hover:bg-purple-50/50"
+                  ? "border-blue-500 bg-blue-50 scale-[1.01] shadow-sm"
+                  : "border-blue-100 hover:border-blue-300 hover:bg-blue-50/50"
                   }`}
                 onDrop={handleDrop}
                 onDragOver={handleDragOver}
                 onDragLeave={handleDragLeave}
               >
-                <div className={`w-16 h-16 rounded-full flex items-center justify-center mx-auto mb-4 transition-colors ${isDragActive ? 'bg-purple-100' : 'bg-purple-100/50'}`}>
-                  <Upload className={`w-8 h-8 ${isDragActive ? 'text-purple-600' : 'text-purple-300'}`} />
+                <div className={`w-16 h-16 rounded-full flex items-center justify-center mx-auto mb-4 transition-colors ${isDragActive ? 'bg-blue-100' : 'bg-blue-100/50'}`}>
+                  <Upload className={`w-8 h-8 ${isDragActive ? 'text-blue-600' : 'text-blue-300'}`} />
                 </div>
-                <p className="text-lg text-purple-800 mb-1 font-bold">
+                <p className="text-lg text-blue-800 mb-1 font-bold">
                   {files.length > 0
                     ? "Drop more files here"
                     : "Drag & Drop files here"}
                 </p>
-                <p className="text-xs text-purple-400 font-medium tracking-wide uppercase">Max 2GB per file</p>
+                <p className="text-xs text-blue-400 font-medium tracking-wide uppercase">Max 2GB per file</p>
               </div>
 
               {/* Selected Files Grid */}
@@ -1113,7 +1135,7 @@ export default function SendPage() {
                 <div className="mt-8 animate-slide-up">
                   <div className="flex justify-between items-end mb-4 px-1">
                     <h3 className="text-lg font-bold text-gray-800">
-                      Selected <span className="text-purple-600">{files.length}</span>
+                      Selected <span className="text-blue-600">{files.length}</span>
                     </h3>
                     <button
                       onClick={removeAllFiles}
@@ -1131,7 +1153,7 @@ export default function SendPage() {
                       return (
                         <div
                           key={f.name + f.size + idx}
-                          className="group relative bg-white rounded-xl p-3 flex flex-col items-center shadow-sm border border-gray-100 hover:shadow-md transition-all hover:border-purple-200"
+                          className="group relative bg-white rounded-xl p-3 flex flex-col items-center shadow-sm border border-gray-100 hover:shadow-md transition-all hover:border-blue-200"
                         >
                           <button
                             onClick={() => removeFile(idx)}
@@ -1162,10 +1184,10 @@ export default function SendPage() {
                             )}
                           </div>
 
-                          <span className="font-semibold text-purple-900 break-all text-center text-xs mb-0.5 line-clamp-2 w-full">
+                          <span className="font-semibold text-slate-900 break-all text-center text-xs mb-0.5 line-clamp-2 w-full">
                             {f.name}
                           </span>
-                          <span className="text-[10px] text-purple-400 font-medium">
+                          <span className="text-[10px] text-blue-400 font-medium">
                             {formatBytes(f.size)}
                           </span>
                         </div>
@@ -1180,106 +1202,106 @@ export default function SendPage() {
 
           {/* CONNECTING STEP - New step for nearby device pairing */}
           {step === "connecting" && pairingMethod === "nearby" && (
-            <div className="bg-white rounded-3xl shadow-2xl p-8 sm:p-12 text-center animate-fade-in border border-purple-100">
+            <div className="bg-white rounded-3xl shadow-sm p-8 sm:p-12 text-center animate-fade-in border border-blue-100">
               <div className="relative w-24 h-24 mx-auto mb-6">
-                <div className="absolute inset-0 bg-purple-200 rounded-full animate-ping opacity-20"></div>
-                <div className="relative w-24 h-24 bg-gradient-to-tr from-purple-500 to-indigo-600 rounded-full flex items-center justify-center shadow-xl">
-                  <Smartphone className="w-10 h-10 text-white" />
+                <div className="absolute inset-0 bg-blue-200 rounded-full animate-ping opacity-20"></div>
+                <div className="relative w-24 h-24 bg-gradient-to-tr from-blue-500 to-blue-600 rounded-full flex items-center justify-center shadow-sm">
+                  <Smartphone className="w-7 h-7 text-white" />
                 </div>
               </div>
 
-              <h2 className="text-3xl font-black text-purple-900 mb-2">
+              <h2 className="text-3xl font-semibold text-slate-900 mb-2">
                 Connecting to Device
               </h2>
-              <p className="text-purple-600 font-medium mb-6">
+              <p className="text-blue-600 font-medium mb-6">
                 Establishing secure connection with
               </p>
 
-              <div className="inline-flex items-center gap-3 bg-purple-50 px-6 py-3 rounded-full mb-8 border border-purple-100">
-                <div className="w-10 h-10 bg-gradient-to-br from-purple-100 to-blue-100 rounded-full flex items-center justify-center">
-                  <Smartphone className="w-5 h-5 text-purple-600" />
+              <div className="inline-flex items-center gap-3 bg-blue-50 px-6 py-3 rounded-full mb-8 border border-blue-100">
+                <div className="w-10 h-10 bg-gradient-to-br from-blue-100 to-blue-100 rounded-full flex items-center justify-center">
+                  <Smartphone className="w-5 h-5 text-blue-600" />
                 </div>
-                <span className="font-bold text-purple-900">{pairedDeviceName}</span>
+                <span className="font-bold text-slate-900">{pairedDeviceName}</span>
               </div>
 
               {/* Show selected files preview */}
               {files.length > 0 && (
-                <div className="bg-purple-50/80 rounded-xl p-4 border border-purple-100 max-w-sm mx-auto">
+                <div className="bg-blue-50/80 rounded-xl p-4 border border-blue-100 max-w-sm mx-auto">
                   <div className="flex justify-between items-center mb-2">
-                    <span className="text-xs font-bold text-purple-400 uppercase tracking-wider">Preparing to send</span>
-                    <span className="text-xs font-bold text-purple-700 bg-white px-2 py-0.5 rounded-full shadow-sm">{files.length} files</span>
+                    <span className="text-xs font-bold text-blue-400 uppercase tracking-wider">Preparing to send</span>
+                    <span className="text-xs font-bold text-blue-700 bg-white px-2 py-0.5 rounded-full shadow-sm">{files.length} files</span>
                   </div>
                   <div className="flex -space-x-2 overflow-hidden mb-2 justify-center">
                     {files.slice(0, 5).map((f, i) => (
-                      <div key={i} className="inline-block h-8 w-8 rounded-full ring-2 ring-white bg-purple-100 flex items-center justify-center text-xs shadow-sm">
+                      <div key={i} className="inline-block h-8 w-8 rounded-full ring-2 ring-white bg-blue-100 flex items-center justify-center text-xs shadow-sm">
                         {f.type.startsWith('image') ? '🖼️' : '📄'}
                       </div>
                     ))}
                     {files.length > 5 && (
-                      <div className="inline-block h-8 w-8 rounded-full ring-2 ring-white bg-purple-100 flex items-center justify-center text-[10px] font-bold text-purple-500">
+                      <div className="inline-block h-8 w-8 rounded-full ring-2 ring-white bg-blue-100 flex items-center justify-center text-[10px] font-bold text-blue-500">
                         +{files.length - 5}
                       </div>
                     )}
                   </div>
-                  <div className="text-xs text-purple-500 font-medium">
+                  <div className="text-xs text-blue-500 font-medium">
                     Total size: {formatBytes(files.reduce((acc, f) => acc + f.size, 0))}
                   </div>
                 </div>
               )}
 
               <div className="flex items-center justify-center gap-2 mt-8">
-                <div className="w-2.5 h-2.5 bg-purple-600 rounded-full animate-bounce" style={{ animationDelay: '0ms' }}></div>
-                <div className="w-2.5 h-2.5 bg-purple-600 rounded-full animate-bounce" style={{ animationDelay: '150ms' }}></div>
-                <div className="w-2.5 h-2.5 bg-purple-600 rounded-full animate-bounce" style={{ animationDelay: '300ms' }}></div>
+                <div className="w-2.5 h-2.5 bg-blue-600 rounded-full" style={{ animationDelay: '0ms' }}></div>
+                <div className="w-2.5 h-2.5 bg-blue-600 rounded-full" style={{ animationDelay: '150ms' }}></div>
+                <div className="w-2.5 h-2.5 bg-blue-600 rounded-full" style={{ animationDelay: '300ms' }}></div>
               </div>
             </div>
           )}
 
           {/* WAITING STEP - Only show for QR code method */}
           {step === "waiting" && pairingMethod === "qr" && (
-            <div className="bg-white rounded-3xl shadow-2xl p-6 sm:p-10 border border-purple-100">
+            <div className="bg-white rounded-3xl shadow-sm p-6 sm:p-10 border border-blue-100">
               <div className="text-center mb-8">
                 <div className="relative w-24 h-24 mx-auto mb-6">
-                  <div className="absolute inset-0 bg-purple-100 rounded-full animate-ping opacity-20"></div>
-                  <div className="relative w-24 h-24 bg-linear-to-tr from-purple-500 to-indigo-600 rounded-full flex items-center justify-center shadow-xl">
-                    <Wifi className="w-10 h-10 text-white animate-pulse" />
+                  <div className="absolute inset-0 bg-blue-100 rounded-full animate-ping opacity-20"></div>
+                  <div className="relative w-24 h-24 bg-linear-to-tr from-blue-500 to-blue-600 rounded-full flex items-center justify-center shadow-sm">
+                    <Wifi className="w-7 h-7 text-white animate-pulse" />
                   </div>
                 </div>
 
-                <h2 className="text-3xl font-black text-purple-900 mb-2">
+                <h2 className="text-3xl font-semibold text-slate-900 mb-2">
                   Ready to Send
                 </h2>
-                <p className="text-purple-600 font-medium">Scan QR code or open link on receiver</p>
+                <p className="text-blue-600 font-medium">Scan QR code or open link on receiver</p>
               </div>
 
               {/* Show selected files preview */}
               {files.length > 0 && (
-                <div className="bg-purple-50/80 rounded-xl p-4 mb-8 border border-purple-100">
+                <div className="bg-blue-50/80 rounded-xl p-4 mb-8 border border-blue-100">
                   <div className="flex justify-between items-center mb-2">
-                    <span className="text-xs font-bold text-purple-400 uppercase tracking-wider">Sending</span>
-                    <span className="text-xs font-bold text-purple-700 bg-white px-2 py-0.5 rounded-full shadow-sm">{files.length} files</span>
+                    <span className="text-xs font-bold text-blue-400 uppercase tracking-wider">Sending</span>
+                    <span className="text-xs font-bold text-blue-700 bg-white px-2 py-0.5 rounded-full shadow-sm">{files.length} files</span>
                   </div>
                   <div className="flex -space-x-2 overflow-hidden mb-2">
                     {files.slice(0, 5).map((f, i) => (
-                      <div key={i} className="inline-block h-8 w-8 rounded-full ring-2 ring-white bg-purple-100 flex items-center justify-center text-xs shadow-sm">
+                      <div key={i} className="inline-block h-8 w-8 rounded-full ring-2 ring-white bg-blue-100 flex items-center justify-center text-xs shadow-sm">
                         {f.type.startsWith('image') ? '🖼️' : '📄'}
                       </div>
                     ))}
                     {files.length > 5 && (
-                      <div className="inline-block h-8 w-8 rounded-full ring-2 ring-white bg-purple-50 flex items-center justify-center text-[10px] font-bold text-purple-500">
+                      <div className="inline-block h-8 w-8 rounded-full ring-2 ring-white bg-blue-50 flex items-center justify-center text-[10px] font-bold text-blue-500">
                         +{files.length - 5}
                       </div>
                     )}
                   </div>
-                  <div className="text-xs text-purple-500 font-medium">
+                  <div className="text-xs text-blue-500 font-medium">
                     Total size: {formatBytes(files.reduce((acc, f) => acc + f.size, 0))}
                   </div>
                 </div>
               )}
 
-              <div className="bg-white border-2 border-indigo-100 rounded-2xl p-6 mb-8 flex flex-col items-center w-full max-w-xs sm:max-w-sm mx-auto shadow-sm">
+              <div className="bg-white border-2 border-blue-100 rounded-2xl p-6 mb-8 flex flex-col items-center w-full max-w-xs sm:max-w-sm mx-auto shadow-sm">
 
-                <div className="text-5xl font-mono font-bold text-indigo-600 text-center tracking-widest mb-6 select-all">
+                <div className="text-5xl font-mono font-bold text-blue-600 text-center tracking-widest mb-6 select-all">
                   {sessionCode || "......"}
                 </div>
                 {sessionCode && (
@@ -1298,14 +1320,14 @@ export default function SendPage() {
                     <div className="grid grid-cols-2 gap-3 w-full">
                       <button
                         onClick={copyCode}
-                        className="col-span-1 bg-indigo-50 text-indigo-700 py-3 rounded-xl hover:bg-indigo-100 transition-colors font-bold text-sm flex flex-col items-center justify-center gap-1"
+                        className="col-span-1 bg-blue-50 text-blue-700 py-3 rounded-xl hover:bg-blue-100 transition-colors font-bold text-sm flex flex-col items-center justify-center gap-1"
                       >
                         <Copy className="w-4 h-4" />
                         {copyStatus === "code" ? "Copied" : "Copy Code"}
                       </button>
                       <button
                         onClick={copyLink}
-                        className="col-span-1 bg-indigo-50 text-indigo-700 py-3 rounded-xl hover:bg-indigo-100 transition-colors font-bold text-sm flex flex-col items-center justify-center gap-1"
+                        className="col-span-1 bg-blue-50 text-blue-700 py-3 rounded-xl hover:bg-blue-100 transition-colors font-bold text-sm flex flex-col items-center justify-center gap-1"
                       >
                         <LinkIcon className="w-4 h-4" />
                         {copyStatus === "link" ? "Copied" : "Copy Link"}
@@ -1327,7 +1349,7 @@ export default function SendPage() {
                           copyLink();
                         }
                       }}
-                      className="w-full mt-3 bg-indigo-600 text-white py-3 px-4 rounded-xl hover:bg-indigo-700 transition-colors flex items-center justify-center gap-2 font-bold shadow-lg shadow-indigo-200"
+                      className="w-full mt-3 bg-blue-600 text-white py-3 px-4 rounded-xl hover:bg-blue-700 transition-colors flex items-center justify-center gap-2 font-bold shadow-sm shadow-blue-200"
                     >
                       Share Link
                     </button>
@@ -1343,14 +1365,14 @@ export default function SendPage() {
 
           {/* CONNECTED STEP */}
           {step === "connected" && (
-            <div className="bg-white rounded-3xl shadow-xl p-8 sm:p-12 text-center animate-fade-in">
+            <div className="bg-white rounded-3xl shadow-sm p-8 sm:p-12 text-center animate-fade-in">
               <div className="w-24 h-24 bg-green-100 rounded-full flex items-center justify-center mx-auto mb-6 animate-pulse">
                 <Check className="w-10 h-10 text-green-600" />
               </div>
-              <h2 className="text-3xl font-black text-purple-900 mb-2">
+              <h2 className="text-3xl font-semibold text-slate-900 mb-2">
                 Connected!
               </h2>
-              <p className="text-purple-700 font-medium">
+              <p className="text-blue-700 font-medium">
                 {pairingMethod === "nearby" && pairedDeviceName
                   ? `Connected to ${pairedDeviceName}`
                   : "Secure handshake established"}
@@ -1360,9 +1382,9 @@ export default function SendPage() {
 
           {/* TRANSFERRING STEP */}
           {step === "transferring" && (
-            <div className="bg-white rounded-3xl shadow-xl p-6 sm:p-10 border border-purple-100">
+            <div className="bg-white rounded-3xl shadow-sm p-6 sm:p-10 border border-blue-100">
               <div className="flex items-center justify-between mb-8">
-                <h2 className="text-2xl font-black text-purple-900">
+                <h2 className="text-2xl font-semibold text-slate-900">
                   Sending Files...
                 </h2>
                 <div className="h-2 w-2 rounded-full bg-green-500 animate-pulse"></div>
@@ -1376,27 +1398,27 @@ export default function SendPage() {
                   return (
                     <div
                       key={f.name + f.size}
-                      className="bg-purple-50/50 rounded-xl p-4 border border-purple-100"
+                      className="bg-blue-50/50 rounded-xl p-4 border border-blue-100"
                     >
                       <div className="flex justify-between items-center mb-3">
                         <div className="flex items-center gap-3 overflow-hidden">
-                          <div className={`h-10 w-10 rounded-lg flex items-center justify-center shrink-0 ${isComplete ? 'bg-green-100 text-green-600' : 'bg-purple-100 text-purple-600'}`}>
+                          <div className={`h-10 w-10 rounded-lg flex items-center justify-center shrink-0 ${isComplete ? 'bg-green-100 text-green-600' : 'bg-blue-100 text-blue-600'}`}>
                             {isComplete ? <Check className="w-5 h-5" /> : <Upload className="w-5 h-5" />}
                           </div>
                           <div className="min-w-0">
-                            <div className="font-bold text-purple-900 text-sm truncate">{f.name}</div>
-                            <div className="text-xs text-purple-500">{formatBytes(f.size)}</div>
+                            <div className="font-bold text-slate-900 text-sm truncate">{f.name}</div>
+                            <div className="text-xs text-blue-500">{formatBytes(f.size)}</div>
                           </div>
                         </div>
                         <div className="text-right">
-                          <div className="text-sm font-bold text-purple-900">{Math.round(progress)}%</div>
-                          <div className="text-xs text-purple-500/70 font-mono">{formatSpeed(speedList[idx] || 0)}</div>
+                          <div className="text-sm font-bold text-slate-900">{Math.round(progress)}%</div>
+                          <div className="text-xs text-blue-500/70 font-mono">{formatSpeed(speedList[idx] || 0)}</div>
                         </div>
                       </div>
 
-                      <div className="w-full h-2 bg-purple-100 rounded-full overflow-hidden">
+                      <div className="w-full h-2 bg-blue-100 rounded-full overflow-hidden">
                         <div
-                          className={`h-full transition-all duration-300 ease-out rounded-full ${isComplete ? 'bg-green-500' : 'bg-purple-600'}`}
+                          className={`h-full transition-all duration-300 ease-out rounded-full ${isComplete ? 'bg-green-500' : 'bg-blue-600'}`}
                           style={{ width: `${progress}%` }}
                         />
                       </div>
@@ -1409,19 +1431,19 @@ export default function SendPage() {
 
           {/* COMPLETE STEP */}
           {step === "complete" && (
-            <div className="bg-white rounded-3xl shadow-2xl p-8 sm:p-12 text-center animate-pop-in">
+            <div className="bg-white rounded-3xl shadow-sm p-8 sm:p-12 text-center">
               <div className="w-24 h-24 bg-green-100 rounded-full flex items-center justify-center mx-auto mb-6">
                 <Check className="w-12 h-12 text-green-600" />
               </div>
-              <h2 className="text-3xl font-black text-purple-900 mb-2">
+              <h2 className="text-3xl font-semibold text-slate-900 mb-2">
                 All Done!
               </h2>
-              <p className="text-purple-700 mb-8 font-medium">
+              <p className="text-blue-700 mb-8 font-medium">
                 Successfully sent {files.length} {files.length === 1 ? 'file' : 'files'}.
               </p>
               <button
                 onClick={reset}
-                className="w-full bg-purple-700 text-white py-4 px-6 rounded-xl hover:bg-purple-800 transition-colors font-bold shadow-lg"
+                className="w-full bg-blue-700 text-white py-4 px-6 rounded-xl hover:bg-blue-800 transition-colors font-bold shadow-sm"
               >
                 Send More Files
               </button>
@@ -1432,20 +1454,20 @@ export default function SendPage() {
 
       {/* FLOATING ACTION BAR */}
       {files.length > 0 && step === "select" && (
-        <div className="fixed bottom-0 left-0 right-0 z-30 bg-white/80 backdrop-blur-xl border-t border-purple-100 shadow-[0_-5px_20px_-5px_rgba(0,0,0,0.1)] animate-slide-up">
+        <div className="fixed bottom-0 left-0 right-0 z-30 bg-white/80 backdrop-blur-xl border-t border-blue-100 shadow-[0_-5px_20px_-5px_rgba(0,0,0,0.1)] animate-slide-up">
           <div className="max-w-2xl mx-auto px-4 py-4 flex items-center justify-between gap-4">
             <div className="flex flex-col min-w-0">
-              <span className="font-bold text-purple-950 text-sm">
+              <span className="font-bold text-blue-950 text-sm">
                 {files.length} {files.length === 1 ? "file" : "files"} selected
               </span>
-              <span className="text-xs text-purple-600 truncate font-medium">
+              <span className="text-xs text-blue-600 truncate font-medium">
                 Total size: {formatBytes(files.reduce((acc, f) => acc + f.size, 0))}
               </span>
             </div>
             <button
               onClick={handleSend}
               disabled={!readyToSend}
-              className="bg-purple-600 text-white px-8 py-3 rounded-xl font-bold hover:bg-purple-700 transition-colors disabled:bg-purple-100 disabled:text-purple-300 disabled:cursor-not-allowed shadow-lg hover:shadow-purple-200 flex items-center gap-2 whitespace-nowrap active:scale-95 transform"
+              className="bg-blue-600 text-white px-8 py-3 rounded-xl font-bold hover:bg-blue-700 transition-colors disabled:bg-blue-100 disabled:text-blue-300 disabled:cursor-not-allowed shadow-sm hover:shadow-blue-200 flex items-center gap-2 whitespace-nowrap active:scale-95 transform"
             >
               Send Now
               <User className="w-4 h-4 ml-1 opacity-70" />

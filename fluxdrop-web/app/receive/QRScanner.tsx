@@ -6,9 +6,13 @@ interface QRScannerModalProps {
   onClose: () => void;
 }
 
+interface ScannerControls {
+  stop(): void;
+}
+
 export default function QRScannerModal({ onResult, onClose }: QRScannerModalProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const controlsRef = useRef<any>(null);
+  const controlsRef = useRef<ScannerControls | null>(null);
 
   useEffect(() => {
     let active = true;

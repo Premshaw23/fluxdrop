@@ -22,6 +22,7 @@ import { RTCConnection } from "@/lib/webrtc/RTCConnection";
 import {
   FileTransferReceiver,
   FileMetadata,
+  TransferProgress,
   formatBytes,
   formatSpeed,
   formatTime,
@@ -115,13 +116,14 @@ export default function ReceivePage() {
     }).catch(err => console.error("Auto-connect failed:", err));
 
     // Listen for Invites
-    client.on('discovery:invite', (message: any) => {
+    client.on('discovery:invite', (message) => {
       if (isMountedRef.current && stepRef.current === 'enter-code') {
+        if (typeof message.code !== 'string') return;
         // Use a native confirm or custom UI. For MVp, native confirm.
         // "User X wants to send you files. Accept?"
         // Actually, lets just Auto-Join if it matches our expectation or show a toast?
         // Better: Auto-fill code and join.
-        console.log(`📨 Received invite from ${message.senderName} with code ${message.code}`);
+        console.log(`📨 Received invite from ${String(message.senderName)} with code ${message.code}`);
         setCode(message.code);
         handleJoinSession(message.code);
       }
@@ -321,8 +323,7 @@ export default function ReceivePage() {
 
         // Batch metadata handler
         transfer.onBatchMetadata = (batch) => {
-          const files =
-            (batch as any)?.files || (batch as any)?.batchMetadata?.files;
+          const files = batch.files;
           console.log("[ReceivePage] onBatchMetadata:", files);
 
           if (!files) return;
@@ -373,7 +374,7 @@ export default function ReceivePage() {
         // In the setupTransferReceiver function, update the onProgress handler:
 
         // ✅ FIXED: Progress updates now use fileIndex from progress object
-        transfer.onProgress = (prog: any) => {
+        transfer.onProgress = (prog: TransferProgress) => {
           // Use fileIndex from progress if available, otherwise fall back to fileIndexRef
           const idx =
             prog.fileIndex !== undefined
@@ -536,6 +537,7 @@ export default function ReceivePage() {
 
       signaling.on("public-key", async (message) => {
         console.log("[ReceivePage] Received peer public key");
+        if (typeof message.publicKey !== "string") return;
         const raw = Uint8Array.from(atob(message.publicKey), (c) =>
           c.charCodeAt(0)
         );
@@ -552,12 +554,14 @@ export default function ReceivePage() {
       });
 
       signaling.on("offer", async (message) => {
+        if (typeof message.sdp !== "string") return;
         await rtc.setRemoteDescription({ type: "offer", sdp: message.sdp });
         const answer = await rtc.createAnswer();
         signaling.sendAnswer(answer.sdp!);
       });
 
       signaling.on("ice-candidate", async (message) => {
+        if (!message.candidate) return;
         await rtc.addIceCandidate(message.candidate);
       });
 
@@ -577,7 +581,11 @@ export default function ReceivePage() {
           return;
         }
 
-        setError(message.error || "Session error. Please try again.");
+        setError(
+          typeof message.error === "string"
+            ? message.error
+            : "Session error. Please try again."
+        );
         setStep("enter-code");
         setHandshakeInProgress(false);
       });
@@ -685,7 +693,7 @@ export default function ReceivePage() {
   };
 
   return (
-    <div className="min-h-screen bg-linear-to-br from-white via-blue-50 to-purple-50">
+    <div className="min-h-screen bg-slate-50">
       <style jsx>{`
         @keyframes bounce-once {
           0%,
@@ -701,11 +709,11 @@ export default function ReceivePage() {
         }
       `}</style>
 
-      <header className="border-b bg-white/60 backdrop-blur-md shadow-sm sticky top-0 z-20">
+      <header className="border-b border-slate-200 bg-white sticky top-0 z-20">
         <div className="container mx-auto px-4 py-4 flex items-center justify-between">
           <Link
             href="/"
-            className="inline-flex items-center gap-2 text-purple-900 hover:text-purple-700 font-semibold transition-colors"
+            className="inline-flex items-center gap-2 text-slate-900 hover:text-blue-700 font-semibold transition-colors"
           >
             <ArrowLeft className="w-5 h-5" />
             <span>Back</span>
@@ -725,22 +733,22 @@ export default function ReceivePage() {
       {handshakeInProgress && (
         <div className="flex flex-col items-center justify-center mt-8 animate-fade-in">
           <div className="relative w-16 h-16 mb-4">
-            <div className="absolute inset-0 bg-purple-100 rounded-full animate-ping opacity-25"></div>
-            <div className="relative w-16 h-16 bg-purple-50 rounded-full flex items-center justify-center border-2 border-purple-200">
-              <div className="w-8 h-8 border-3 border-purple-200 border-t-purple-600 animate-spin rounded-full"></div>
+            <div className="absolute inset-0 bg-blue-100 rounded-full animate-ping opacity-25"></div>
+            <div className="relative w-16 h-16 bg-blue-50 rounded-full flex items-center justify-center border-2 border-blue-200">
+              <div className="w-8 h-8 border-3 border-blue-200 border-t-blue-600 animate-spin rounded-full"></div>
             </div>
           </div>
-          <p className="text-purple-700 font-bold text-lg">
+          <p className="text-blue-700 font-bold text-lg">
             Establishing secure connection...
           </p>
-          <p className="text-purple-400 text-sm">Almost there</p>
+          <p className="text-blue-400 text-sm">Almost there</p>
         </div>
       )}
 
       <main className="container mx-auto px-4 py-12 sm:py-16">
         <div className="max-w-2xl mx-auto">
           {error && (
-            <div className="mb-6 p-4 bg-red-50 border border-red-200 rounded-xl text-red-700 shadow-lg animate-shake flex items-center gap-3">
+            <div className="mb-6 p-4 bg-red-50 border border-red-200 rounded-xl text-red-700 shadow-sm animate-shake flex items-center gap-3">
               <div className="w-10 h-10 bg-red-100 rounded-full flex items-center justify-center shrink-0">
                 <span className="font-bold">!</span>
               </div>
@@ -767,18 +775,18 @@ export default function ReceivePage() {
           )}
 
           {step === "enter-code" && (
-            <div className="bg-white/80 backdrop-blur-xl rounded-2xl sm:rounded-3xl shadow-2xl p-6 sm:p-10 border border-white/50 animate-fade-in">
+            <div className="bg-white rounded-2xl shadow-sm p-6 sm:p-10 border border-slate-200 animate-fade-in">
               <div className="text-center mb-8">
-                <div className="w-20 h-20 bg-linear-to-br from-purple-500 to-indigo-600 rounded-full flex items-center justify-center mx-auto mb-4 shadow-xl shadow-purple-200 animate-pop-in">
-                  <Download className="w-10 h-10 text-white" />
+                <div className="w-14 h-14 bg-blue-700 rounded-2xl flex items-center justify-center mx-auto mb-4 shadow-sm shadow-blue-200">
+                  <Download className="w-7 h-7 text-white" />
                 </div>
                 <div className="sm:hidden mb-6 flex justify-center">
                   <UserIdentityDisplay />
                 </div>
-                <h2 className="text-3xl font-black mb-2 text-purple-900 tracking-tight">
+                <h2 className="text-3xl font-semibold mb-2 text-slate-900 tracking-tight">
                   Receive Files
                 </h2>
-                <p className="text-purple-600/70 text-base">
+                <p className="text-blue-600/70 text-base">
                   Enter the 6-digit code or scan QR
                 </p>
               </div>
@@ -795,10 +803,10 @@ export default function ReceivePage() {
 
               <div className="relative my-8">
                 <div className="absolute inset-0 flex items-center">
-                  <div className="w-full border-t border-purple-100"></div>
+                  <div className="w-full border-t border-blue-100"></div>
                 </div>
                 <div className="relative flex justify-center text-xs uppercase">
-                  <span className="bg-white px-4 text-purple-400 font-bold tracking-widest">Or Enter Connection Code</span>
+                  <span className="bg-white px-4 text-blue-400 font-bold tracking-widest">Or Enter Connection Code</span>
                 </div>
               </div>
 
@@ -809,7 +817,7 @@ export default function ReceivePage() {
                   value={code}
                   onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))}
                   placeholder="000000"
-                  className="w-full text-4xl sm:text-5xl font-mono font-black text-center text-purple-600 tracking-[0.2em] p-4 sm:p-5 border-2 border-purple-100 rounded-2xl focus:border-purple-400 bg-purple-50/30 shadow-inner transition-all outline-none placeholder:text-purple-200"
+                  className="w-full text-4xl sm:text-5xl font-mono font-semibold text-center text-blue-600 tracking-[0.2em] p-4 sm:p-5 border-2 border-blue-100 rounded-2xl focus:border-blue-400 bg-blue-50/30 shadow-inner transition-all outline-none placeholder:text-blue-200"
                   autoFocus
                 />
               </div>
@@ -823,7 +831,7 @@ export default function ReceivePage() {
               <button
                 onClick={() => handleJoinSession()}
                 disabled={code.length !== 6}
-                className="w-full bg-purple-600 text-white py-4 px-6 rounded-2xl hover:bg-purple-700 disabled:bg-purple-100 disabled:text-purple-300 font-bold transition-all shadow-xl shadow-purple-100 mb-4 active:scale-[0.98] transform"
+                className="w-full bg-blue-600 text-white py-4 px-6 rounded-2xl hover:bg-blue-700 disabled:bg-blue-100 disabled:text-blue-300 font-bold transition-all shadow-sm shadow-blue-100 mb-4 active:scale-[0.98] transform"
               >
                 <Download className="w-5 h-5 mr-2 inline-block" />
                 Connect & Start Receiving
@@ -832,11 +840,11 @@ export default function ReceivePage() {
           )}
 
           {step === "connecting" && (
-            <div className="bg-white rounded-2xl shadow-lg p-8 text-center border border-gray-100">
-              <div className="w-20 h-20 bg-purple-50 rounded-full flex items-center justify-center mx-auto mb-4 animate-pulse shadow-sm">
-                <Download className="w-10 h-10 text-purple-500" />
+            <div className="bg-white rounded-2xl shadow-sm p-8 text-center border border-gray-100">
+              <div className="w-20 h-20 bg-blue-50 rounded-full flex items-center justify-center mx-auto mb-4 animate-pulse shadow-sm">
+                <Download className="w-10 h-10 text-blue-500" />
               </div>
-              <h2 className="text-3xl text-purple-500 font-bold mb-2">
+              <h2 className="text-3xl text-blue-500 font-bold mb-2">
                 Connecting...
               </h2>
               <p className="text-slate-800">Establishing secure connection</p>
@@ -844,15 +852,15 @@ export default function ReceivePage() {
           )}
 
           {step === "receiving" && metadataList.length > 0 && (
-            <div className="bg-white/80 backdrop-blur-xl rounded-2xl sm:rounded-3xl shadow-2xl p-4 sm:p-10 border border-white/50 animate-fade-in">
+            <div className="bg-white rounded-2xl shadow-sm p-4 sm:p-10 border border-slate-200 animate-fade-in">
               <div className="text-center mb-8">
-                <div className="w-16 h-16 bg-purple-100 rounded-full flex items-center justify-center mx-auto mb-3 animate-pulse">
-                  <Download className="w-8 h-8 text-purple-600" />
+                <div className="w-16 h-16 bg-blue-100 rounded-full flex items-center justify-center mx-auto mb-3 animate-pulse">
+                  <Download className="w-8 h-8 text-blue-600" />
                 </div>
-                <h2 className="text-2xl sm:text-3xl text-purple-900 font-black mb-2 tracking-tight">
+                <h2 className="text-2xl sm:text-3xl text-slate-900 font-semibold mb-2 tracking-tight">
                   Receiving Files
                 </h2>
-                <p className="text-sm text-purple-600 font-medium">
+                <p className="text-sm text-blue-600 font-medium">
                   {receivedFiles.filter(Boolean).length} of{" "}
                   {batchMetadata.length || metadataList.length} complete
                 </p>
@@ -872,8 +880,8 @@ export default function ReceivePage() {
                       className={`rounded-2xl p-4 border transition-all shadow-sm ${isComplete
                         ? "bg-green-50/40 border-green-100"
                         : isActive
-                          ? "bg-purple-50 border-purple-200 ring-2 ring-purple-100"
-                          : "bg-white border-purple-50"
+                          ? "bg-blue-50 border-blue-200 ring-2 ring-blue-100"
+                          : "bg-white border-blue-50"
                         }`}
                     >
                       <div className="flex justify-between items-start mb-2">
@@ -883,14 +891,14 @@ export default function ReceivePage() {
                           )}
                           {isActive && (
                             <div className="w-5 h-5 shrink-0">
-                              <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-purple-500"></div>
+                              <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-blue-500"></div>
                             </div>
                           )}
                           <span
                             className={`font-semibold break-all ${isComplete
                               ? "text-green-700"
                               : isActive
-                                ? "text-purple-600"
+                                ? "text-blue-600"
                                 : "text-gray-500"
                               }`}
                           >
@@ -904,16 +912,16 @@ export default function ReceivePage() {
 
                       {!isComplete && (
                         <>
-                          <div className="w-full h-3 bg-purple-100/50 rounded-full overflow-hidden mb-2 shadow-inner">
+                          <div className="w-full h-3 bg-blue-100/50 rounded-full overflow-hidden mb-2 shadow-inner">
                             <div
-                              className={`h-full transition-all duration-500 rounded-full ${isActive ? "bg-purple-600 shadow-lg" : "bg-purple-200"
+                              className={`h-full transition-all duration-500 rounded-full ${isActive ? "bg-blue-600 shadow-sm" : "bg-blue-200"
                                 }`}
                               style={{ width: `${progressList[idx] || 0}%` }}
                             />
                           </div>
 
-                          <div className="flex justify-between items-center text-[10px] font-bold uppercase tracking-wider text-purple-400 mt-1">
-                            <span className={isActive ? "text-purple-600" : ""}>
+                          <div className="flex justify-between items-center text-[10px] font-bold uppercase tracking-wider text-blue-400 mt-1">
+                            <span className={isActive ? "text-blue-600" : ""}>
                               {isActive
                                 ? `${Math.round(progressList[idx] || 0)}%`
                                 : isPending
@@ -923,11 +931,11 @@ export default function ReceivePage() {
 
                             {isActive && (
                               <div className="flex items-center gap-3">
-                                <span className="bg-purple-100 text-purple-700 px-2 py-0.5 rounded-md">
+                                <span className="bg-blue-100 text-blue-700 px-2 py-0.5 rounded-md">
                                   {formatSpeed(speedList[idx] || 0)}
                                 </span>
                                 {timeRemainingList[idx] > 0 && (
-                                  <span className="text-purple-500">
+                                  <span className="text-blue-500">
                                     {formatTime(timeRemainingList[idx])} remaining
                                   </span>
                                 )}
@@ -958,17 +966,17 @@ export default function ReceivePage() {
               </ul>
 
               {/* Overall Progress */}
-              <div className="mt-10 pt-6 border-t border-purple-100">
-                <div className="flex justify-between text-xs font-bold uppercase tracking-widest text-purple-900 mb-3">
+              <div className="mt-10 pt-6 border-t border-blue-100">
+                <div className="flex justify-between text-xs font-bold uppercase tracking-widest text-slate-900 mb-3">
                   <span>Overall Session Progress</span>
-                  <span className="bg-purple-600 text-white px-3 py-1 rounded-full text-[10px]">
+                  <span className="bg-blue-600 text-white px-3 py-1 rounded-full text-[10px]">
                     {receivedFiles.filter(Boolean).length} /{" "}
                     {batchMetadata.length || metadataList.length} Files
                   </span>
                 </div>
-                <div className="w-full h-4 bg-purple-100 rounded-full overflow-hidden shadow-inner p-1">
+                <div className="w-full h-4 bg-blue-100 rounded-full overflow-hidden shadow-inner p-1">
                   <div
-                    className="h-full bg-gradient-to-r from-purple-500 via-indigo-500 to-purple-600 rounded-full shadow-lg transition-all duration-700 relative"
+                    className="h-full bg-gradient-to-r from-blue-500 via-blue-500 to-blue-600 rounded-full shadow-sm transition-all duration-700 relative"
                     style={{
                       width: `${(receivedFiles.filter(Boolean).length /
                         (batchMetadata.length || metadataList.length || 1)) *
@@ -986,12 +994,12 @@ export default function ReceivePage() {
                 <div className="mt-8">
                   <button
                     onClick={handleDownloadCompleted}
-                    className="w-full bg-purple-600 text-white py-4 rounded-2xl hover:bg-purple-700 font-bold transition-all shadow-xl shadow-purple-200 flex items-center justify-center gap-2 active:scale-[0.98] transform"
+                    className="w-full bg-blue-600 text-white py-4 rounded-2xl hover:bg-blue-700 font-bold transition-all shadow-sm shadow-blue-200 flex items-center justify-center gap-2 active:scale-[0.98] transform"
                   >
                     <Download className="w-5 h-5" />
                     Download {receivedFiles.filter(Boolean).length} Completed {receivedFiles.filter(Boolean).length !== 1 ? "Files" : "File"}
                   </button>
-                  <p className="text-[10px] text-center text-purple-400 mt-3 font-bold uppercase tracking-widest">
+                  <p className="text-[10px] text-center text-blue-400 mt-3 font-bold uppercase tracking-widest">
                     Live download available during transfer
                   </p>
                 </div>
@@ -1000,12 +1008,12 @@ export default function ReceivePage() {
           )}
 
           {step === "complete" && (
-            <div className="bg-white rounded-2xl shadow-lg p-4 sm:p-8 border border-gray-100">
+            <div className="bg-white rounded-2xl shadow-sm p-4 sm:p-8 border border-gray-100">
               <div className="text-center mb-6">
                 <div className="w-20 h-20 bg-green-50 rounded-full flex items-center justify-center mx-auto mb-4 shadow-sm animate-bounce-once">
                   <Check className="w-10 h-10 text-green-600" />
                 </div>
-                <h2 className="text-2xl sm:text-3xl text-purple-500 font-bold mb-2">
+                <h2 className="text-2xl sm:text-3xl text-blue-500 font-bold mb-2">
                   Transfer Complete!
                 </h2>
                 <p className="text-gray-600">
@@ -1062,7 +1070,7 @@ export default function ReceivePage() {
                         {isReceived ? (
                           <button
                             onClick={() => handleDownload(idx)}
-                            className="bg-purple-500 text-white px-3 py-2 rounded hover:bg-purple-600 flex items-center gap-1 transition-colors focus:outline-none focus:ring-2 focus:ring-purple-400 shrink-0"
+                            className="bg-blue-500 text-white px-3 py-2 rounded hover:bg-blue-600 flex items-center gap-1 transition-colors focus:outline-none focus:ring-2 focus:ring-blue-400 shrink-0"
                             aria-label={`Download ${meta.name}`}
                           >
                             <Download className="w-4 h-4" />
@@ -1086,17 +1094,17 @@ export default function ReceivePage() {
               {/* Overall progress bar if not all files received */}
               {receivedFiles.filter(Boolean).length <
                 (batchMetadata.length || metadataList.length) && (
-                  <div className="mb-6 p-4 bg-purple-50 border border-purple-100 rounded-xl">
-                    <div className="flex justify-between text-sm text-purple-800 mb-2">
+                  <div className="mb-6 p-4 bg-blue-50 border border-blue-100 rounded-xl">
+                    <div className="flex justify-between text-sm text-blue-800 mb-2">
                       <span className="font-bold">Transfer in progress...</span>
                       <span className="font-mono">
                         {receivedFiles.filter(Boolean).length} /{" "}
                         {batchMetadata.length || metadataList.length}
                       </span>
                     </div>
-                    <div className="w-full h-3 bg-purple-100 rounded-full overflow-hidden shadow-inner">
+                    <div className="w-full h-3 bg-blue-100 rounded-full overflow-hidden shadow-inner">
                       <div
-                        className="h-full bg-purple-600 transition-all duration-500 rounded-full shadow-lg"
+                        className="h-full bg-blue-600 transition-all duration-500 rounded-full shadow-sm"
                         style={{
                           width: `${(receivedFiles.filter(Boolean).length /
                             (batchMetadata.length || metadataList.length)) *
@@ -1116,7 +1124,7 @@ export default function ReceivePage() {
                       receivedFiles.filter(Boolean).length <
                       (batchMetadata.length || metadataList.length)
                     }
-                    className="w-full bg-purple-600 text-white py-4 rounded-xl hover:bg-purple-700 disabled:bg-purple-100 disabled:text-purple-300 disabled:cursor-not-allowed font-bold transition-all shadow-lg flex items-center justify-center gap-2 active:scale-[0.98] transform"
+                    className="w-full bg-blue-600 text-white py-4 rounded-xl hover:bg-blue-700 disabled:bg-blue-100 disabled:text-blue-300 disabled:cursor-not-allowed font-bold transition-all shadow-sm flex items-center justify-center gap-2 active:scale-[0.98] transform"
                   >
                     <Download className="w-5 h-5" />
                     {receivedFiles.filter(Boolean).length <
@@ -1127,7 +1135,7 @@ export default function ReceivePage() {
                 )}
                 <button
                   onClick={reset}
-                  className="w-full bg-white border-2 border-purple-100 py-4 rounded-xl hover:bg-purple-50 hover:border-purple-200 font-bold text-purple-700 transition-all active:scale-[0.98] transform"
+                  className="w-full bg-white border-2 border-blue-100 py-4 rounded-xl hover:bg-blue-50 hover:border-blue-200 font-bold text-blue-700 transition-all active:scale-[0.98] transform"
                 >
                   Receive More Files
                 </button>
@@ -1172,7 +1180,7 @@ function ScanQrSection({
     <div className="w-full mb-4">
       <button
         type="button"
-        className="w-full px-4 py-3 bg-purple-100 text-purple-700 rounded-lg hover:bg-purple-200 font-semibold mb-4"
+        className="w-full px-4 py-3 bg-blue-100 text-blue-700 rounded-lg hover:bg-blue-200 font-semibold mb-4"
         onClick={() => setShowScanner((v) => !v)}
       >
         {showScanner ? "Close Scanner" : "Scan QR Code"}
