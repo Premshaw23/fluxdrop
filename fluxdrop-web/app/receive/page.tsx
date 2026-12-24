@@ -604,10 +604,77 @@ export default function ReceivePage() {
     setTimeout(() => URL.revokeObjectURL(url), 60_000);
   };
 
+  const handleDownloadIndividually = () => {
+    const metadata = batchMetadata.length ? batchMetadata : metadataList;
+    const files = receivedFiles
+      .map((file, index) => ({ file, index }))
+      .filter(({ file }) => Boolean(file));
+
+    // Keep this synchronous so the browser treats every download as part of
+    // the user's single click. This is the safe fallback when a large ZIP
+    // cannot be streamed directly to disk.
+    for (const { file, index } of files) {
+      const meta = metadata[index];
+      if (!file || !meta) continue;
+      const url = URL.createObjectURL(file);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = meta.name;
+      anchor.rel = "noopener";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    }
+    setExportStatus(`Started ${files.length.toLocaleString()} individual downloads.`);
+  };
+
   const exportRef = useRef<AbortController | null>(null);
   const [exporting, setExporting] = useState(false);
   const [exportStatus, setExportStatus] = useState("");
   useEffect(() => () => exportRef.current?.abort(), []);
+
+  const handleSaveFolder = async () => {
+    const browser = window as Window & {
+      showDirectoryPicker?: (options?: { mode?: "read" | "readwrite" }) => Promise<FileSystemDirectoryHandle>;
+    };
+    if (!browser.showDirectoryPicker) return false;
+
+    const metadata = batchMetadata.length ? batchMetadata : metadataList;
+    const directory = await browser.showDirectoryPicker({ mode: "readwrite" });
+    const files = receivedFiles
+      .map((file, index) => ({ file, index }))
+      .filter(({ file }) => Boolean(file));
+
+    for (let position = 0; position < files.length; position++) {
+      const { file, index } = files[position];
+      const meta = metadata[index];
+      if (!file || !meta) continue;
+
+      const path = (meta.relativePath || meta.name).replaceAll("\\", "/");
+      const parts = path.split("/");
+      if (parts.some(part => !part || part === "." || part === ".." || /[:\0]/.test(part))) {
+        throw new Error("A filename cannot be saved safely.");
+      }
+
+      let parent = directory;
+      for (const part of parts.slice(0, -1)) {
+        parent = await parent.getDirectoryHandle(part, { create: true });
+      }
+      const handle = await parent.getFileHandle(parts[parts.length - 1], { create: true });
+      const writable = await handle.createWritable();
+      try {
+        await writable.write(file);
+        await writable.close();
+      } catch (error) {
+        await writable.abort().catch(() => {});
+        throw error;
+      }
+      setExportStatus(`Saving ${(position + 1).toLocaleString()} of ${files.length.toLocaleString()} files…`);
+    }
+    setExportStatus(`Saved ${files.length.toLocaleString()} files with folder structure.`);
+    return true;
+  };
 
   const handleDownloadCompleted = async () => {
     if (exportRef.current) return;
@@ -623,13 +690,18 @@ export default function ReceivePage() {
     try {
       const browser = window as Window & {
         showSaveFilePicker?: (options: { suggestedName: string }) => Promise<FileSystemFileHandle>;
+        showDirectoryPicker?: (options?: { mode?: "read" | "readwrite" }) => Promise<FileSystemDirectoryHandle>;
       };
       // Open the picker before any asynchronous work consumes the user gesture.
       const handle = browser.showSaveFilePicker
         ? await browser.showSaveFilePicker({ suggestedName: filename })
         : undefined;
       if (!handle && !canZip) {
-        setExportStatus("Large ZIPs need a browser with direct disk saving. Keep this tab open to download individual files.");
+        if (browser.showDirectoryPicker) {
+          await handleSaveFolder();
+        } else {
+          handleDownloadIndividually();
+        }
         return;
       }
       const { archiveStream } = await import("@/lib/transfer/archive");

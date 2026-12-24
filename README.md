@@ -7,9 +7,9 @@ Share files and folders between browsers without creating an account or installi
 ## Send a folder and save it as one ZIP
 
 1. Open [FluxDrop](https://fluxdrop.app) on both devices.
-2. On the sender, choose **Send files → Select Folder**. Leave **Pack as ZIP Archive** unchecked for large folders. Choose **Send Now**.
+2. On the sender, choose **Send files → Select Folder**. You may leave **Pack as ZIP Archive** checked; folders over 128 MiB or 1,000 files are transferred as individual files so they can be zipped safely at the receiver. Choose **Send Now**.
 3. On the receiver, choose **Receive files** and enter the six-digit code or scan the QR code.
-4. Keep both tabs open. When **Transfer Complete** appears, choose **Download All as ZIP** above the file list. In desktop Chrome, choose where to save the archive and wait for confirmation.
+4. Keep both tabs open. When **Transfer Complete** appears, choose **Download All as ZIP** above the file list. In desktop Chrome or Edge, choose where to save the archive and wait for confirmation. The ZIP is streamed directly to disk and preserves nested folders.
 
 **Transfer Complete means the browser has received the files.** Save them before refreshing, closing the tab, or choosing **Receive More Files**. For a single file, use its **Download** button.
 
@@ -18,10 +18,10 @@ Share files and folders between browsers without creating an account or installi
 | Option | When to use it | Limits |
 | --- | --- | --- |
 | Direct transfer | Large files and folders, including projects with thousands of files | Depends on browser storage, free disk space and network conditions |
-| Pack as ZIP Archive | Create one archive on the sender before transfer | Up to 128 MiB and 1,000 files |
-| Download All as ZIP | Save a completed multi-file transfer, including every page and nested folder | Streams ZIP64 to disk with a supported save picker. The in-memory fallback allows up to 128 MiB and 1,000 files |
+| Pack as ZIP Archive | Create one archive on the sender before transfer | Up to 128 MiB and 1,000 files; larger folders automatically transfer as individual files |
+| Download All as ZIP | Save a completed multi-file transfer, including every page and nested folder | Streams the ZIP directly to disk with a supported save picker, without building the whole archive in memory |
 
-For large ZIP downloads, use desktop Chrome on the receiving device from the start. The archive stores files without compression, so allow space for both the received data and the saved ZIP. Individual downloads remain available.
+For large ZIP downloads, use desktop Chrome or Edge on the receiving device from the start. The archive stores files without compression, so allow space for both the received data and the saved ZIP. If direct ZIP saving is unavailable, supported browsers can save the files into a chosen folder while preserving the nested structure; otherwise, individual downloads remain available. Keep the receiver tab open until saving finishes.
 
 ## If the connection drops
 

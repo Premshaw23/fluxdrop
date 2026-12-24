@@ -430,15 +430,16 @@ export default function SendPage() {
         }
       }
       if (sendAsZip && (selected.length > 1 || folder)) {
-        if (total > ZIP_LIMIT || selected.length > 1000) {
-          setError("Turn off ZIP for folders over 128 MB or 1,000 files, then select the folder again.");
-          return;
+        // Small selections can be packed before transfer. Large selections
+        // stay as individual files so the receiver can stream the ZIP directly
+        // to disk instead of building a huge Blob in memory.
+        if (total <= ZIP_LIMIT && selected.length <= 1000) {
+          const { default: JSZip } = await import("jszip");
+          const zip = new JSZip();
+          for (const file of selected) zip.file(file.webkitRelativePath || file.name, file);
+          const blob = await zip.generateAsync({ type: "blob" });
+          selected = [new File([blob], "fluxdrop-files.zip", { type: "application/zip" })];
         }
-        const { default: JSZip } = await import("jszip");
-        const zip = new JSZip();
-        for (const file of selected) zip.file(file.webkitRelativePath || file.name, file);
-        const blob = await zip.generateAsync({ type: "blob" });
-        selected = [new File([blob], "fluxdrop-files.zip", { type: "application/zip" })];
       }
       setPageStart(0);
       setFiles(selected);
